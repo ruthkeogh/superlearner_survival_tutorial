@@ -1,0 +1,695 @@
+---
+title: "The super learner for time-to-event outcomes: A tutorial"
+subtitle: "Implementation using R packages"
+author: "Ruth H. Keogh, Karla Diaz-Ordaz, Nan van Geloven, Jon Michael Gran, Kamaryn T. Tanner"
+date: ""
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+params:
+  jossl_path: "/Users/emsurkeo/Library/CloudStorage/OneDrive-LondonSchoolofHygieneandTropicalMedicine/superlearner_survival/joint-survival-super-learner-main/R-code/functions"
+  run_richer: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      cache = FALSE, fig.width = 5, fig.height = 5)
+```
+
+# Introduction
+
+## Overview
+
+This vignette accompanies the paper:
+
+Keogh RH, Diaz-Ordaz K, van Geloven N, Gran JM, Tanner KT. The super learner for time-to-event outcomes: A tutorial. ArXiv 2026. arXiv:2509.03315v2.
+
+This vignette applies the super learner (SL) methods described in the paper to the Rotterdam breast cancer data, using the R packages and code made available by the methods' developers:
+
+* the **discrete-time SL** of Polley and van der Laan (2011), using the `SuperLearner` package (Section 4);
+* the **continuous-time ensemble SL** of Westling et al. (2023) using the `survSuperLearner` package, and the similar **continuous-time ensemble SL** of Sabathe & Foucher (2024) using the `survivalSL` package (Section 5);
+* the **continuous-time non-ensemble SL** (joint survival SL) of Munch & Gerds (2025), using code from the `jossl` repository (Section 6).
+
+For comparison we also fit three individual learners: Cox regression, Cox regression with the Lasso, and a random survival forest (Section 3).
+
+The target estimand throughout is the conditional risk of death by 10 years, $1-S(10|X)$. Models are developed in a training set (70% of the data) and their predictive performance is assessed in a test set (30%).
+
+A companion vignette, `vignette_SL_byhand.Rmd`, implements the discrete-time SL and the joint survival SL "by hand", without the packages, to show each step of the algorithm.
+
+In Section 9 we implement the **SL approach based on pseudo observations**, as proposed by Sachs et al. (2019) and summarised in the supplementary materials of the paper (Supplementary Section S2). 
+
+## Running this vignette
+
+We will need the following packages:
+
+```{r packages}
+library(tidyverse)
+library(survival)
+library(riskRegression)
+library(glmnet)
+library(randomForestSRC)
+library(ranger)
+library(nnls)
+library(gam)
+library(pch)
+library(data.table)
+library(SuperLearner)
+library(survivalSL)
+library(timeROC)
+library(survSuperLearner)  # devtools::install_github("tedwestling/survSuperLearner")
+library(pseudo) # for SL using pseudo-observations only
+library(kernlab) # for SL using pseudo-observations only, requires polspline and rpart pckages to be installed
+```
+
+For joint survival super learner we need to obtain the `jossl` function code from Github, as this is not a package. Download the repository at <https://github.com/amnudn/joint-survival-super-learner> and set the parameter `jossl_path` (in the header of this file) to its `R-code/functions` folder. The Munch & Gerds section is skipped if that folder is not found.
+
+The richer sets of candidate learners (Section 7) take much longer to run. They are switched on by default, but you can set `run_richer: false` in the header of this file to exclude these methods.
+
+# Data and set-up
+
+## Rotterdam data
+
+The Rotterdam data is freely available as part of the `survival` package. The file `setup/rotterdam_setup.R` prepares the data, including the following modifications:
+
+* follow-up is administratively censored just after 10 years (`status` = 1 for death, 0 for censored);
+* time is measured in years;
+* tumour size is coded as two indicators (`size1`: 20-50mm, `size2`: >50mm), grade as 0/1, and year of surgery as indicators for 1986-89 (`year1`) and 1990-93 (`year2`);
+* the data are split at random into a training set `dta_train` (2087 individuals) and a test set `dta_test` (895 individuals).
+
+```{r data}
+source("setup/rotterdam_setup.R")
+dim(dta_train); dim(dta_test)
+table(dta_train$status)
+```
+
+The candidate predictors used in all analyses are:
+
+```{r covs}
+covs <- c("year1", "year2", "age", "meno", "size1", "size2", "grade",
+          "nodes", "pgr", "er", "hormon", "chemo")
+```
+
+## Censoring weights for evaluation in the test data
+
+All the performance measures we use in the test data need inverse probability of censoring weights. `setup/censoring_weights_KM.R` estimates these with the Kaplan-Meier estimator of the censoring distribution in the test data, which assumes that censoring is independent of the covariates. It creates:
+
+* `dta_test$cens.wt`: the weight for each person at their own event or censoring time (used for the Brier score);
+* `wt_matrix_eventsonly`: a matrix of weights for each person at each event time (used for the C-index and the AUC).
+
+```{r cens-weights}
+source("setup/functions.R")
+source("setup/censoring_weights_KM.R")
+```
+
+The repository also has files that estimate these weights with a SL for the censoring distribution, which allows censoring to depend on covariates (`censoring_weights_discretetime_SL.R`, `censoring_weights_continuoustime_SL_Westling.R` and `censoring_weights_continuoustime_SL_MunchGerds.R`, all in `setup/`). Source one of these in place of `censoring_weights_KM.R` above to use it.
+
+## Measures of predictive performance
+
+We assess the predicted 10-year risks obtained using each method using the following measures:
+
+* the Brier score at 10 years, and the scaled Brier score (index of prediction accuracy, IPA), which compares the Brier score with that of a null model;
+* Uno's C-index up to 10 years;
+* the cumulative/dynamic AUCt at 10 years.
+* a calibration plot: individuals are grouped by tenths of predicted risk, and the mean predicted risk in each group is plotted against the Kaplan-Meier estimate of the 10-year risk in that group.
+
+The functions `Brier`, `ipa`, `c_index_ties` and `wCD_AUCt` are in `setup/functions.R`. Some existing packages can be used to calculate the measures obtained using these functions, but they do not all accept a vector of risk predictions directly (for example, some require a formula using `Surv`, which means they cannot be used after using SL). The helper functions shown below are therefore used for consistency throughout the vignette:
+
+* `evaluate_risk()` collects all four measures for a vector of predicted risks;
+* `calib_plot()` draws the calibration plot.
+
+```{r eval-fn}
+# latest event time before time 10
+max.event.time <- max(dta_test$time[dta_test$status == 1]) 
+
+evaluate_risk <- function(risk.pred, method) {
+  data.frame(
+    method   = method,
+    Brier    = Brier(time = dta_test$time, status = dta_test$status, risk = risk.pred,
+                     seq.time = 10, weights = dta_test$cens.wt),
+    IPA      = ipa(time = dta_test$time, status = dta_test$status, risk = risk.pred,
+                   seq.time = 10, weights = dta_test$cens.wt),
+    C_index  = 100 * as.numeric(c_index_ties(time = dta_test$time, status = dta_test$status,
+                                             risk = risk.pred, tau = 10,
+                                             weightmatrix = wt_matrix_eventsonly)),
+    AUC      = 100 * wCD_AUCt(time = dta_test$time, status = dta_test$status, risk = risk.pred,
+                              seq.time = max.event.time, plot = FALSE,
+                              weightmatrix = wt_matrix_eventsonly)$AUCt$AUC
+  )
+}
+
+results <- list()
+```
+
+
+
+```{r calib-fn}
+calib_plot <- function(risk.pred, main = "") {
+  cut_points <- c(0, quantile(risk.pred, probs = seq(0.1, 0.9, 0.1)), 1)
+  risk_group <- cut(risk.pred, breaks = cut_points, include.lowest = TRUE, labels = FALSE)
+  pred_grp <- sapply(1:10, function(g) mean(risk.pred[risk_group == g]))
+  obs_grp <- sapply(1:10, function(g) {
+    if (!any(risk_group == g)) return(NA)
+    km <- survfit(Surv(time, status) ~ 1, data = dta_test[risk_group == g, ])
+    1 - stepfun(km$time, c(1, km$surv))(10)
+  })
+  plot(pred_grp, obs_grp, type = "b", xlim = c(0, 1), ylim = c(0, 1),
+       xlab = "Predicted risk", ylab = "Estimated actual risk", main = main)
+  abline(0, 1, lty = 2)
+}
+```
+
+# Individual learners
+
+## Cox regression
+
+We fit a Cox model in the training data and then obtain estimates of the risk up to time 10 in the test data. The `evaluate_risk()` function obtains the predictive performance measures.
+
+```{r cox}
+cox.mod <- coxph(as.formula(paste("Surv(time, status) ~", paste(covs, collapse = "+"))),
+                 data = dta_train, x = TRUE)
+risk.cox <- as.numeric(predictRisk(cox.mod, newdata = dta_test, times = 10))
+results$cox <- evaluate_risk(risk.cox, "Cox regression")
+```
+
+We check that we get the same results using existing packages as we get from using our functions used in `evaluate_risk()`.
+
+```{r coxcheck}
+evaluate_risk(risk.cox, "Cox regression")
+
+# Brier score and IPA - using riskRegression
+# IPA=1-brier(Cox model)/brier(null model)
+Score(list(Cox=cox.mod),Surv(time,status)~1,data=dta_test,
+         metrics="brier",times=10)
+
+#c -index - using concordance
+concordance(Surv(dta_test$time, dta_test$status) ~ risk.cox,
+            newdata=dta_test,
+            reverse = TRUE,
+            timewt = "n/G2")$concordance
+
+# AUC - using riskRegression
+Score(list(Cox=cox.mod),Surv(time,status)~1,data=dta_test,
+      metrics="auc",times=10)
+
+# AUC - using timeROC
+timeROC(T = dta_test$time,delta = dta_test$status,marker = risk.cox,
+         cause = 1,weighting = "marginal",times = 10,iid = FALSE)
+```
+
+## Cox regression with the Lasso
+
+In the application of Cox regression with the Lasso the penalty parameter is chosen by 10-fold cross-validation using the C-index (`type.measure="C"`), which is the `cv.glmnet` default.
+
+```{r coxlasso}
+xmat.train <- as.matrix(dta_train[, covs])
+xmat.test  <- as.matrix(dta_test[, covs])
+set.seed(1)
+cox.lasso <- cv.glmnet(x = xmat.train, y = Surv(dta_train$time, dta_train$status),
+                       family = "cox", alpha = 1, type.measure = "C")
+predict(cox.lasso, s = "lambda.min", type = "coefficients")
+
+sf.lasso <- survfit(cox.lasso, s = "lambda.min", x = xmat.train,
+                    y = Surv(dta_train$time, dta_train$status), newx = xmat.test)
+risk.lasso <- 1 - sf.lasso$surv[sf.lasso$time == 10, ]
+results$lasso <- evaluate_risk(risk.lasso, "Cox regression - Lasso")
+```
+
+## Random survival forest
+
+For the random survival forest application using `rfsrc` we specify `ntime = 0`, which makes `rfsrc` use all unique event times rather than a subset. If `ntime` is not specified then the default is to use a smaller number of times, which is faster.
+
+```{r rsf}
+set.seed(1)
+rfsrc.fit <- rfsrc(as.formula(paste("Surv(time, status) ~", paste(covs, collapse = "+"))),
+                   data = dta_train, ntime = 0)
+rfsrc.pred <- predict(rfsrc.fit, newdata = dta_test, importance = "none")
+
+# survival at 10 years, read off the step function of predicted survival
+surv10.rsf <- apply(rfsrc.pred$survival, 1, function(x)
+  stats::approx(c(0, rfsrc.pred$time.interest), c(1, x),
+                method = "constant", xout = 10, rule = 2)$y)
+risk.rsf <- 1 - surv10.rsf
+results$rsf <- evaluate_risk(risk.rsf, "Random survival forest")
+```
+
+# Discrete-time super learner (Polley and van der Laan)
+
+## Data set-up
+
+For the discrete-time SL the follow-up is split into time periods, and each candidate learner models the discrete-time hazard $Q(t|X)$, the probability of death in period $t$ given survival to its start. The first step for using the `SuperLearner` package for a binary outcome is to prepare the data in "long" format, with one row per time period for each person up to their end of follow-up. We illustrate the method using 10 time periods of length 1 year and then using 100 time periods of length 0.1 years. 
+
+The discrete time data sets are created as follows:
+
+```{r discrete10-data}
+times10 <- 0:9
+train10 <- survSplit(Surv(time, status) ~ ., data = dta_train, cut = times10,
+                     start = "tstart", end = "tstop", event = "event")
+test10 <- merge(dta_test, data.frame(tstart = times10))  # one row per person per period
+test10 <- test10[order(test10$pid, test10$tstart), ]
+```
+
+```{r discrete100-data}
+times100 <- seq(0, max(dta_train$time), 0.1)
+train100 <- survSplit(Surv(time, status) ~ ., data = dta_train, cut = times100,
+                      start = "tstart", end = "tstop", event = "event")
+test100 <- merge(dta_test, data.frame(tstart = times100))
+test100 <- test100[order(test100$pid, test100$tstart), ]
+```
+
+## SL set-up
+
+The `SuperLearner` package includes two of the three loss functions outlined in the paper:
+
+* `method.NNLS`: the squared-error loss $L_{L2}$ for the hazard, with weights from non-negative least squares;
+* `method.NNloglik`: the log-likelihood loss $L_{loglik}$ for the hazard.
+
+The IPCW loss $L_{IPCW}$ is not available in the package. It is implemented in the by-hand vignette.
+
+In this section we use the following simple set of candidate learners: the mean (no covariates), logistic regression (`SL.glm`), logistic regression with the Lasso (`SL.glmnet`) and a random forest (`SL.ranger`). The code below specifies the SL library to include these learners, and creates a function `fit_discrete_SL` that applies the `SuperLearner` function for specified train and test data sets, SL library and method (the loss function). We also create the function `surv_from_haz` to calculate the survival probability based on the discrete-time hazards using $S(10|X)=\prod_t\{1-Q(t|X)\}$.
+
+Setting `id = pid` (the id variable in the Rotterdam data) ensures that all of a person's rows in the discrete-time data are selected in the same cross-validation fold.
+
+```{r discrete-fns}
+SL.library.simple <- list("SL.mean", "SL.glm", "SL.glmnet", "SL.ranger")
+
+fit_discrete_SL <- function(train, test, X, method, SL.library = SL.library.simple) {
+  set.seed(1)
+  SuperLearner(Y = train$event, X = train[, X], newX = test[, X],
+               family = binomial(), SL.library = SL.library,
+               method = method, id = train$pid, verbose = FALSE,
+               cvControl = list(V = 5))
+}
+
+# survival probabilities from predicted discrete-time hazards (one row per person-period)
+surv_from_haz <- function(haz, id) ave(1 - haz, id, FUN = cumprod)
+```
+
+## Using 10 time periods
+
+For the implementation using 10 time periods each candidate learner includes an indicator for each period, so the baseline hazard is allowed to differ by period. The indicator variables are created below, before running the SL function. 
+
+```{r discrete10-data2}
+for (k in times10) {
+  train10[[paste0("tstart", k)]] <- as.numeric(train10$tstart == k)
+  test10[[paste0("tstart", k)]]  <- as.numeric(test10$tstart == k)
+}
+X10 <- c(paste0("tstart", times10), covs)
+dim(train10)
+```
+
+```{r discrete10-fit}
+sl10.L2  <- fit_discrete_SL(train10, test10, X10, "method.NNLS")
+sl10.ll  <- fit_discrete_SL(train10, test10, X10, "method.NNloglik")
+
+# cross-validated risk (mean expected loss) and ensemble weights for each learner
+cbind(cvRisk.L2 = sl10.L2$cvRisk, coef.L2 = sl10.L2$coef,
+      cvRisk.loglik = sl10.ll$cvRisk, coef.loglik = sl10.ll$coef)
+```
+
+The risk by 10 years is one minus the survival probability at the end of the last period (the period starting at 9 years).
+
+```{r discrete10-eval}
+risk.dt10.L2 <- 1 - surv_from_haz(sl10.L2$SL.predict[, 1], test10$pid)[test10$tstart == 9]
+risk.dt10.ll <- 1 - surv_from_haz(sl10.ll$SL.predict[, 1], test10$pid)[test10$tstart == 9]
+results$dt10.L2 <- evaluate_risk(risk.dt10.L2, "Discrete-time SL: 10 periods, L2 loss")
+results$dt10.ll <- evaluate_risk(risk.dt10.ll, "Discrete-time SL: 10 periods, loglik loss")
+```
+
+## Using 100 time periods
+
+For the implementation using 100 time periods, having a separate indicator for each period is no longer practical, so time enters each learner as a cubic polynomial. The variables for doing this are created below, before running the SL function. 
+
+```{r discrete100-data2}
+train100$tstart2 <- train100$tstart^2; train100$tstart3 <- train100$tstart^3
+test100$tstart2  <- test100$tstart^2;  test100$tstart3  <- test100$tstart^3
+X100 <- c("tstart", "tstart2", "tstart3", covs)
+dim(train100)
+```
+
+```{r discrete100-fit}
+sl100.L2 <- fit_discrete_SL(train100, test100, X100, "method.NNLS")
+sl100.ll <- fit_discrete_SL(train100, test100, X100, "method.NNloglik")
+cbind(cvRisk.L2 = sl100.L2$cvRisk, coef.L2 = sl100.L2$coef,
+      cvRisk.loglik = sl100.ll$cvRisk, coef.loglik = sl100.ll$coef)
+```
+
+```{r discrete100-eval}
+# survival at the end of the period starting at 9.9 years (as in the paper's analysis);
+risk.dt100.L2 <- 1 - surv_from_haz(sl100.L2$SL.predict[, 1], test100$pid)[test100$tstart == 9.9]
+risk.dt100.ll <- 1 - surv_from_haz(sl100.ll$SL.predict[, 1], test100$pid)[test100$tstart == 9.9]
+results$dt100.L2 <- evaluate_risk(risk.dt100.L2, "Discrete-time SL: 100 periods, L2 loss")
+results$dt100.ll <- evaluate_risk(risk.dt100.ll, "Discrete-time SL: 100 periods, loglik loss")
+```
+
+# Continuous-time ensemble super learners 
+
+## Using `survSuperLearner` (Westling et al.)
+
+`survSuperLearner` fits SLs for both the event-time distribution $S(t|X)$ and the censoring distribution $G(t|X)$. The two are linked: the loss function for each uses the other. The package therefore iterates between updating the ensemble weights for $S$ and for $G$ until the predicted survival curves stop changing (convergence threshold $10^{-5}$). Candidate learners are combined with screening algorithms: `"All"` uses all covariates, and `"survscreen.glmnet"` keeps those selected by a Cox Lasso.
+
+The simple set of candidate learners, used for both the event and the censoring distributions, is: Kaplan-Meier, Cox regression, Cox regression with Lasso screening, and a random survival forest.
+
+Setting `new.times = 10` gives the ensemble's predicted survival probability at 10 years for each person in the test data.
+
+```{r westling-fit}
+event.SL.library <- list(c("survSL.km", "All"),
+                         c("survSL.coxph", "All"),
+                         c("survSL.coxph", "survscreen.glmnet"),
+                         c("survSL.rfsrc", "All"))
+cens.SL.library <- event.SL.library
+
+set.seed(1)
+sl.westling <- survSuperLearner(time = dta_train$time, event = dta_train$status,
+                                X = dta_train[, covs], newX = dta_test[, covs],
+                                new.times = 10,
+                                event.SL.library = event.SL.library,
+                                cens.SL.library = cens.SL.library,
+                                cvControl = list(V = 5),
+                                control = list(saveFitLibrary = TRUE),
+                                verbose = FALSE)
+
+# ensemble weights for the event and censoring distributions
+sl.westling$event.coef
+sl.westling$cens.coef
+```
+
+
+
+```{r westling-eval}
+risk.westling <- 1 - as.numeric(sl.westling$event.SL.predict)
+results$westling <- evaluate_risk(risk.westling, "Continuous-time SL: Westling et al.")
+```
+
+## Using `survivalSL` (Sabathe & Foucher)
+
+`survivalSL` fits  a SL for the event-time distribution $S(t|X)$. We use the following simple set of candidate learners: Cox regression, Cox regression with Lasso, and a random survival forest. Censoring is assumed not to depend on covariates and censoring weights are estimated using the Kaplan-Meier estimator. 
+
+Using `survivalSL` originally gave an error when the library `LIB_COXall` was included, which may be because `LIB_COXall` does not include `x=TRUE`. The error also occurs in the example provided in the `survivalSL` help file when `LIB_COXall` is added. The code below is a patch that resolves this (Claude was used to identify this issue and to create the patch). The patch code only needs to be run once in a given R session. 
+
+```{r survivalSL-patch}
+# Patch LIB_COXall so the Cox model stores its own data
+f <- survivalSL:::LIB_COXall
+txt <- deparse(f)
+i <- grep("coxph(formula, data = data)", txt, fixed = TRUE)
+stopifnot(length(i) == 1)   # stop if the line isn't found
+txt[i] <- sub("coxph(formula, data = data)",
+              "coxph(formula, data = data, model = TRUE, x = TRUE)",
+              txt[i], fixed = TRUE)
+f_fixed <- eval(parse(text = txt))
+environment(f_fixed) <- asNamespace("survivalSL")
+assignInNamespace("LIB_COXall", f_fixed, ns = "survivalSL")
+rm(f, txt, i, f_fixed)
+
+```
+
+```{r sf-fit}
+survivalSL.library <- c("LIB_COXall","LIB_COXlasso","LIB_RSF")
+
+sl.sf <- survivalSL(formula=as.formula(paste("Surv(time, status) ~", paste(covs, collapse = "+"))),
+                         data=dta_train,
+                         methods=survivalSL.library,
+                         metric="ibs",
+                         cv=5,
+                         seed=1)
+
+# ensemble weights
+sl.sf
+```
+
+```{r sf-eval}
+results.sf <- predict(sl.sf, newdata=dta_test, newtimes=10)
+risk.sf <- 1 - results.sf$predictions$sl
+  
+results$sf <- evaluate_risk(risk.sf, "Continuous-time SL: Sabathe & Foucher")
+```
+
+# Joint survival super learner (Munch & Gerds)
+
+The joint survival SL is a non-ensemble SL. Candidate learners are specified for the cumulative hazards of both the event and censoring, and every pair (event learner, censoring learner) is assessed. The loss is an integrated Brier score over the three observed states (event-free and uncensored, observed event, censored). No censoring weights are needed, because a person's observed state is known at every time. The selected SL is the pair with the lowest cross-validated loss. Predictions of $S(10|X)$ use only the event learner in that pair.
+
+The candidate learners, for both event and censoring, are: Nelson-Aalen (a Cox model with no covariates), Cox regression, Cox regression using the Lasso, and a random survival forest. This gives 16 pairs.
+
+```{r jossl-source, cache=FALSE}
+have_jossl <- dir.exists(params$jossl_path)
+if (have_jossl) {
+  invisible(lapply(list.files(params$jossl_path, pattern = "\\.R$", full.names = TRUE), source))
+} else {
+  message("jossl functions not found at ", params$jossl_path, ": skipping this section.")
+}
+```
+
+```{r jossl-fit, eval=have_jossl}
+f_rhs <- as.formula(paste("~", paste(covs, collapse = "+")))
+learners <- list(
+  N_Aa        = list(model = "cox",    x_form = ~1),
+  cox         = list(model = "cox",    x_form = f_rhs),
+  cox_penalty = list(model = "GLMnet", x_form = f_rhs),
+  rf          = list(model = "rfsrc",  x_form = f_rhs, n.time = 0)
+)
+
+set.seed(1)
+sl.jossl <- jossl(learners = list(cause1 = learners, censor = learners),
+                  data = as.data.table(dta_train),
+                  time = 10, integrate = TRUE, split.method = "cv5", B = 1,
+                  time_grid_length = 100, vars = NULL, collapse = TRUE)
+
+sl.jossl$fitted_winners
+sl.jossl$cv_fit
+```
+
+In our analysis the selected pair has the random survival forest for the event, so the joint survival SL's predictions are those of the random survival forest fitted to the full training data (Section 3). If a different event learner wins when you run this, refit that learner on `dta_train` instead.
+
+```{r jossl-eval, eval=have_jossl}
+risk.jossl <- risk.rsf
+results$jossl <- evaluate_risk(risk.jossl, "Continuous-time SL: Munch & Gerds")
+```
+
+# Using richer sets of candidate learners
+
+Above we used a simple set of learners to illustrate the implementation of the methods. The paper also reports SLs based on richer sets of candidate learners. The code chunks below run only when you specify `run_richer: true` in the `params` section of the preamble at the top of this file.
+
+## Discrete-time SL, using 10 time periods
+
+This set of learners that we use for the discrete-time SL follows that used by Tanner et al. (2020): GLMs, Bayesian GLM, glmnet with three values of $\alpha$, GAMs with 2-5 degrees of freedom, seven XGBoost learners and three random forests. Learners with particular tuning parameters are made by small wrapper functions.
+
+```{r richer-discrete, eval=params$run_richer}
+library(xgboost); library(arm)
+
+make_wrapper <- function(name, base, args) {
+  assign(name, function(...) do.call(base, c(list(...), args)), envir = .GlobalEnv)
+  name
+}
+richer.library <- c(
+  "SL.mean", "SL.glm", "SL.bayesglm", "SL.glmnet",
+  make_wrapper("SL.glmnet.0",   "SL.glmnet", list(alpha = 0)),
+  make_wrapper("SL.glmnet.0.5", "SL.glmnet", list(alpha = 0.5)),
+  sapply(2:5, function(d) make_wrapper(paste0("SL.gam.", d), "SL.gam", list(deg.gam = d))),
+  apply(rbind(c(3, .1, 10), c(4, .1, 10), c(4, .1, 1), c(6, .1, 10),
+              c(6, .1, 1), c(6, .3, 10), c(6, .3, 1)), 1, function(p)
+    make_wrapper(paste("SL.xgboost", p[1], p[2], p[3], sep = "."), "SL.xgboost",
+                 list(max_depth = p[1], shrinkage = p[2], minobspernode = p[3]))),
+  sapply(c(1, 2, 5), function(m) make_wrapper(paste0("SL.ranger.", m), "SL.ranger",
+                                              list(min.node.size = m)))
+)
+
+sl10r.L2 <- fit_discrete_SL(train10, test10, X10, "method.NNLS",     as.list(richer.library))
+sl10r.ll <- fit_discrete_SL(train10, test10, X10, "method.NNloglik", as.list(richer.library))
+round(cbind(coef.L2 = sl10r.L2$coef, coef.loglik = sl10r.ll$coef), 3)
+
+results$dt10r.L2 <- evaluate_risk(
+  1 - surv_from_haz(sl10r.L2$SL.predict[, 1], test10$pid)[test10$tstart == 9],
+  "Discrete-time SL (richer): 10 periods, L2 loss")
+results$dt10r.ll <- evaluate_risk(
+  1 - surv_from_haz(sl10r.ll$SL.predict[, 1], test10$pid)[test10$tstart == 9],
+  "Discrete-time SL (richer): 10 periods, loglik loss")
+```
+
+## Continuous-time ensemble SL
+
+For the continuous time SL of Westling et al. we use all the learners built into `survSuperLearner`, which adds the following learners to the simpler set used above: exponential, Weibull and log-logistic regressions, a GAM Cox model and piecewise constant hazard regression.
+
+```{r richer-westling, eval=params$run_richer}
+richer.surv.library <- list(c("survSL.km", "All"), c("survSL.coxph", "All"),
+                            c("survSL.coxph", "survscreen.glmnet"), c("survSL.rfsrc", "All"),
+                            c("survSL.expreg", "All"), c("survSL.weibreg", "All"),
+                            c("survSL.loglogreg", "All"), c("survSL.gam", "All"),
+                            c("survSL.pchreg", "All"))
+set.seed(1)
+sl.westling.r <- survSuperLearner(time = dta_train$time, event = dta_train$status,
+                                  X = dta_train[, covs], newX = dta_test[, covs],
+                                  new.times = 10,
+                                  event.SL.library = richer.surv.library,
+                                  cens.SL.library = richer.surv.library,
+                                  cvControl = list(V = 5),
+                                  control = list(saveFitLibrary = TRUE), verbose = FALSE)
+round(sl.westling.r$event.coef, 3)
+round(sl.westling.r$cens.coef, 3)
+
+# evaluation results
+results$westling.r <- evaluate_risk(1 - as.numeric(sl.westling.r$event.SL.predict),
+                                    "Continuous-time SL (richer): Westling et al.")
+```
+
+We also use the `survivalSL` package including all of the built in learners: AFT models (gamma, generalised gamma, Weibull), proportional hazards models (exponential, Gompertz, flexible parametric model using splines), Cox models (with all covariates, AIC covariate selection, elastic net, Lasso, ridge regression), random survival forest, PLANN.
+
+```{r richer-sf, eval=params$run_richer}
+richer.survivalSL.library <- c("LIB_AFTgamma", "LIB_AFTggamma","LIB_AFTweibull","LIB_PHexponential",
+                               "LIB_PHgompertz","LIB_PHspline","LIB_COXall","LIB_COXaic","LIB_COXen",
+                               "LIB_COXlasso","LIB_COXridge","LIB_RSF","LIB_PLANN")
+
+sl.sf.r <- survivalSL(formula=as.formula(paste("Surv(time, status) ~", paste(covs, collapse = "+"))),
+                         data=dta_train,
+                         methods=richer.survivalSL.library,
+                         metric="ibs",
+                         cv=5,
+                         seed=1)
+
+# ensemble weights
+sl.sf.r
+
+# evaluation results
+results.sf.r <- predict(sl.sf.r, newdata=dta_test, newtimes=10)
+risk.sf.r <- 1 - results.sf.r$predictions$sl
+  
+results$sf.r <- evaluate_risk(risk.sf.r, "Continuous-time SL (richer): Sabathe & Foucher")
+```
+
+# Results
+
+The table below brings together the performance measures in the test data (C-index and AUC(t) are shown as percentages). It corresponds to Table 1 of the paper.
+
+```{r results-table}
+res <- bind_rows(results)
+knitr::kable(res, digits = c(0, 3, 1, 1, 1), row.names = FALSE,
+             col.names = c("Prediction method", "Brier score", "Scaled Brier (IPA)",
+                           "C-index", "AUC(10)"))
+```
+
+Calibration plots for the four types of SL can be generated as follows:
+
+```{r calib, fig.width=10, fig.height=8}
+par(mfrow = c(2,2))
+calib_plot(risk.dt10.L2, "Discrete-time SL (10 periods, L2)")
+calib_plot(risk.westling, "Westling et al. SL")
+calib_plot(risk.sf, "Sabathe & Foucher SL (IBS)")
+calib_plot(risk.rsf, "Munch & Gerds SL (= RSF)")
+```
+
+# SL using pseudo-observations
+
+To use the pseudo-observations SL approach of Sachs et al. (2019) we made minor modifications to the functions provided at <https://github.com/sachsmc/pseupersims> to make them suitable for our setting without competing events. The modified functions are in `setup/functions_pseudoobs.R`. The code defines a loss function based on the AUC (`method.pseudoAUC`).
+
+```{r pobs-functions}
+source("setup/functions_pseudoobs.R")
+```
+
+The next step is to calculate the pseudo-observations at times 1,2...,10, which is done using the `add_pseudo_obs` function. A new version of the data is then created, containing the pseudo-observations at each time and a time variable `ptime`.
+
+```{r pobs-calc}
+add_pseudo_obs <- function(data, tme = 1:10) {
+  
+  psuo <- pseudoci(data$time, event = data$status, tmax = tme)
+  data <- do.call(rbind, lapply(1:length(tme), 
+                                function(x) cbind(data, 
+                                                  pseudo = psuo$pseudo$cause1[, x], 
+                                                  ptime = tme[x])))
+  data
+}
+
+dta_train_p<-add_pseudo_obs(data=dta_train,tme=1:10)
+```
+
+We can now use `SuperLearner` with the pseudo-observations as continuous outcomes. We use the same set of candidate learners as used in the code of Sachs et al. (2019), which include a GLM, GAM, random forest, support vector machine, adaptive polynomial spline regression, recursive partitioning and regression trees, and XGBoost with different tuning parameters. The loss function defined above is specified using `method = "method.pseudoAUC"`. Prior to using the `SuperLearner` function we standardise the continuous covariates, which appears to be important for avoiding risk estimates outside the range from 0 to 1. 
+
+```{r pobs-sl}
+#add time of interest to the test data
+dta_test$ptime<-10
+
+#set up candidate learners 
+tune = list(ntrees = c(200),
+            max_depth = 2,
+            shrinkage = c(0.01, 0.1, .2))
+learners = create.Learner("SL.xgboost", tune = tune, detailed_names = T, name_prefix = "xgb")
+
+SL.library <-  c("SL.glm",  "SL.gam",  "SL.ksvm", "SL.ranger",
+                 "SL.rpart", "SL.glmnet","SL.polymars", learners$names)
+
+#standardise continuous variables, 
+
+mean.age<-mean(dta_train$age)
+sd.age<-sd(dta_train$age)
+
+mean.nodes<-mean(dta_train$nodes)
+sd.nodes<-sd(dta_train$nodes)
+
+mean.pgr<-mean(dta_train$pgr)
+sd.pgr<-sd(dta_train$pgr)
+
+mean.er<-mean(dta_train$er)
+sd.er<-sd(dta_train$er)
+
+dta_train_p$age_std<-(dta_train_p$age-mean.age)/sd.age
+dta_train_p$nodes_std<-(dta_train_p$nodes-mean.nodes)/sd.nodes
+dta_train_p$pgr_std<-(dta_train_p$pgr-mean.pgr)/sd.pgr
+dta_train_p$er_std<-(dta_train_p$er-mean.er)/sd.er
+
+dta_test$age_std<-(dta_test$age-mean.age)/sd.age
+dta_test$nodes_std<-(dta_test$nodes-mean.nodes)/sd.nodes
+dta_test$pgr_std<-(dta_test$pgr-mean.pgr)/sd.pgr
+dta_test$er_std<-(dta_test$er-mean.er)/sd.er
+
+set.seed(1)
+sl.pobs<- SuperLearner(Y = dta_train_p$pseudo, 
+                            X = dta_train_p[,c("ptime","year1","year2","age_std","meno","size1","size2","grade","nodes_std","pgr_std",
+                                                "er_std","hormon","chemo")],
+                            newX=dta_test[,c("ptime","year1","year2","age_std","meno","size1","size2","grade","nodes_std","pgr_std",
+                                             "er_std","hormon","chemo")],
+                            SL.library = SL.library, 
+                            id = dta_train_p$pid,
+                            verbose = FALSE, 
+                            method = "method.pseudoAUC", 
+                            cvControl = list(V = 5),
+                            control = list(timedex = dta_train_p$ptime == 10))
+```
+
+A drawback of using pseudo observations in prediction is that it can give risk estimates that are negative or greater than 1. This happens here and we truncate the estimates to 0 or 1. 
+
+```{r pobs-res}
+risk.pobs <- sl.pobs$SL.predict
+
+summary(risk.pobs)
+
+#truncate predicted risks to range 0 to 1
+risk.pobs.trunc<-ifelse(risk.pobs<0,0,risk.pobs)
+risk.pobs.trunc<-ifelse(risk.pobs.trunc>1,1,risk.pobs.trunc)
+
+evaluate_risk(risk.pobs.trunc, "SL pseudo-observations")
+```
+
+# References
+
+Foucher Y, Sabathe C. survivalSL: Super Learner for Survival Prediction from Censored Data, 2026. <https://CRAN.R-project.org/package=survivalSL>. R package version 1.1.
+
+Keogh RH, Diaz-Ordaz K, van Geloven N, Gran JM, Tanner KT. The super learner for time-to-event outcomes: a tutorial. arXiv:2509.03315v2, 2026. <https://arxiv.org/abs/2509.03315>
+
+Munch A and Gerds TA. The joint survival super learner: A super learner for right-censored data. *Statistica Neerlandica*, 80(2):e70026, 2026. <https://doi.org/10.1111/stan.70026>
+
+Polley EC, van der Laan MJ. Super learning for right-censored data. In: van der Laan MJ, Rose S. *Targeted Learning: Causal Inference for Observational and Experimental Data*. New York: Springer; 2011. p. 249–258.
+
+Polley E, LeDell E, Kennedy C, Lendle S, van der Laan M. SuperLearner: Super Learner Prediction, 2024. <https://cran.r-project.org/package=SuperLearner>. R package version 2.0-29.
+
+Sabathe C, Foucher Y. survivalSL: an R package for predicting survival by a super learner. *The R Journal* 2024; 16(4): 4–22. <https://doi.org/10.32614/RJ-2024-037>
+
+Sachs MC, Discacciati A, Everhov ÅH, Olén O, Gabriel EE. Ensemble prediction of time-to-event outcomes with competing risks: a case-study of surgical complications in Crohn's disease. *Journal of the Royal Statistical Society: Series C* 2019; 68(5): 1431–1446. <https://doi.org/10.1111/rssc.12367>
+
+Tanner KT, Sharples LD, Daniel RM, Keogh RH. Dynamic survival prediction combining landmarking with a machine learning ensemble: methodology and empirical comparison. *Journal of the Royal Statistical Society: Series A* 2021; 184(1): 3–30. <https://doi.org/10.1111/rssa.12611>
+
+Westling T, Luedtke A, Gilbert PB, Carone M. Inference for treatment-specific survival curves using machine learning. *Journal of the American Statistical Association* 2024; 119(546): 1541–1553. <https://doi.org/10.1080/01621459.2023.2205060>
+
+# Session information
+
+```{r session, cache=FALSE}
+sessionInfo()
+```
