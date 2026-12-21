@@ -1,28 +1,43 @@
 # The super learner for time-to-event outcomes: A tutorial
 
-The super learner for time-to-event outcomes: A tutorial.
+Code accompanying the paper:
 
-Ruth Keogh, Karla Diaz-Ordaz, Nan van Geloven, Jon Michael Gran, Kamaryn T. Tanner.
+> Keogh RH, Diaz-Ordaz K, van Geloven N, Gran JM, Tanner KT. The super learner for time-to-event outcomes: A tutorial. arXiv:2509.03315, 2026. <https://arxiv.org/abs/2509.03315>
 
-https://arxiv.org/abs/2509.03315
+The vignettes apply the super learner (SL) methods described in the paper to the Rotterdam breast cancer data (from the `survival` package), and reproduce the results in Section 6 of the paper and the Supplementary Materials.
 
-Code illustrating the use of the superlearner for time-to-event outcomes. Three methods are used: the discrete-time super learner of Polley and van der Laan (2011), the continuous-time super learners of Westling et al. (2023) and Munch and Gerds (2024,2025). The methods are applied to the rotterdam data set available in the 'survival' package in R. Methods are implemented using the packages 'superlearner' and 'survSuperLearner' and code from the 'joint survival super learner' (jossl) repository. By-hand implementations are also provided to clearly illustrate the steps involved. 
+## Vignettes
 
-References
+| Vignette | Contents | View |
+|---|---|---|
+| `vignette_SL_packages.Rmd` | SLs implemented using the available R packages and code: discrete-time SL (`SuperLearner`), continuous-time ensemble SLs (`survSuperLearner`, `survivalSL`), joint survival SL (`jossl`), and the SL based on pseudo-observations | [HTML](https://ruthkeogh.github.io/superlearner_survival_tutorial/vignette_SL_packages.html) |
+| `vignette_SL_byhand.Rmd` | 'By hand' implementations of the discrete-time SL (including the IPCW loss) and the joint survival SL, showing each step of the algorithms | [HTML](https://ruthkeogh.github.io/superlearner_survival_tutorial/vignette_SL_byhand.html) |
 
-Munch, A. and Gerds, T.A. (2024). The state learner – a super learner for right-censored data. arXiv, arXiv:2405.17259.
+## Running the vignettes
 
-Munch, A. and Gerds, T.A. (2025). The joint survival super learner: A super learner for right-censored data. arXiv, arXiv:2405.17259v2
+1. Download or clone this repository and open the `.Rproj` file in RStudio, so that the working directory is the repository folder.
+2. Install the required packages:
+   ```r
+   install.packages(c("tidyverse", "survival", "riskRegression", "glmnet",
+                      "randomForestSRC", "ranger", "nnls", "gam", "pch", data.table",
+                      "SuperLearner", "survivalSL", "timeROC", "xgboost", "arm",
+                      "pseudo", "kernlab", "polspline", "rpart"))
+   devtools::install_github("tedwestling/survSuperLearner")
+   ```
+3. For the joint survival SL, download the code from <https://github.com/amnudn/joint-survival-super-learner> (it is not a package) and set the parameter `jossl_path` in the header of `vignette_SL_packages.Rmd` to its `R-code/functions` folder. If this folder is not found, that section is skipped.
+4. The SLs using richer sets of candidate learners take much longer to run. Set `run_richer: false` in the header of `vignette_SL_packages.Rmd` to skip them.
+5. Knit the vignettes in RStudio.
 
-Munch, A. and Gerds, T.A. (2025). The joint survival super learner (jossl). GitHub repository. https://github.com/amnudn/joint-survival-super-learner
+## Files
 
-Polley, E.C. and van der Laan, M.J. (2011). Super learning for right-censored data, 1st edition. New York: Springer, pp. 249–258.
+The `setup/` folder contains code sourced by the vignettes:
 
-Polley, E., LeDell, E., Chris Kennedy, C., Sam Lendle, S. and van der Laan, M. (2024). Super-
-Learner: Super Learner Prediction. R package version 2.0-29. https://CRAN.R-project.org/package=SuperLearner
+- `rotterdam_setup.R`: prepares the Rotterdam data and splits it into training and test sets
+- `functions.R`: functions for the performance measures (Brier score, scaled Brier score, C-index, AUC)
+- `censoring_weights_KM.R`: censoring weights for evaluation in the test data, using the Kaplan-Meier estimator
+- `censoring_weights_discretetime_SL.R`, `censoring_weights_continuoustime_SL_Westling.R`, `censoring_weights_continuoustime_SL_MunchGerds.R`: alternative censoring weights estimated using a SL for the censoring distribution
+- `functions_pseudoobs.R`: functions for the SL based on pseudo-observations, adapted from <https://github.com/sachsmc/pseupersims>
 
-Westling, T., Luedtke, A., Gilbert, P. B. and Carone, M. (2023). Inference for treatment-specific survival curves using machine learning. Journal of the American Statistical Association 119(546), 1541–1553.
+## Contact
 
-Westling, T. and Elder, A. survSuperLearner: Super learning of conditional survival functions with right-censored time-to-event outcomes in discrete or continuous time. GitHub repository. https://github.com/tedwestling/survSuperLearner
-
-
+Ruth Keogh, London School of Hygiene & Tropical Medicine
