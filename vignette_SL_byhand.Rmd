@@ -1,0 +1,671 @@
+---
+title: "The super learner for time-to-event outcomes: A tutorial"
+subtitle: "Implementation by hand"
+author: "Ruth H. Keogh, Karla Diaz-Ordaz, Nan van Geloven, Jon Michael Gran, Kamaryn T. Tanner"
+date: ""
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, cache = FALSE)
+```
+
+# Introduction
+
+## Overview
+
+This vignette accompanies the paper:
+
+Keogh RH, Diaz-Ordaz K, van Geloven N, Gran JM, Tanner KT. The super learner for time-to-event outcomes: A tutorial. ArXiv 2026. arXiv:2509.03315v2.
+
+This vignette implements two of the super learners (SLs) described in the paper "by hand", without the packages written by the methods' developers. The aim is to make each step of the algorithm explicit:
+
+* the **discrete-time SL** of Polley and van der Laan (2011), with all three loss functions outlined in the paper (Section 3);
+* the **joint survival SL** of Munch and Gerds (2025), a continuous-time non-ensemble SL (Section 4).
+
+The companion vignette `vignette_SL_packages.Rmd` fits the same SLs with the `SuperLearner` and `jossl` code.
+
+The steps follow the general outline given in Section 2.2 of the paper:
+
+1. Dividing data into $K$ folds.
+2. Cross-validation of candidate learners: fit each candidate learner in each training set $D_{-k}$.
+3. Obtaining cross-validated estimates: use the fitted learners to obtain cross-validated predictions in each validation set $D_k$;
+4. Estimating the mean expected loss (cross-validated risk) of each learner, which gives the non-ensemble SL;
+5. Deriving an ensemble: for the ensemble SL, find the weighted combination of learners that minimises the loss, then refit the learners on the full training data to make predictions.
+
+The data, the target estimand ($1-S(10|X)$, the risk of death by 10 years), the training/test split and the performance measures are the same as in that vignette. Knit this file from the root of the repository.
+
+## Running this vignette
+
+We will need the following packages:
+
+```{r packages}
+library(tidyverse)
+library(survival)
+library(riskRegression)
+library(glmnet)
+library(randomForestSRC)
+library(ranger)
+library(nnls)
+```
+
+# Data and set-up
+
+## Rotterdam data
+
+The Rotterdam data is freely available as part of the `survival` package. The file `setup/rotterdam_setup.R` prepares the data, including the following modifications:
+
+* follow-up is administratively censored just after 10 years (`status` = 1 for death, 0 for censored);
+* time is measured in years;
+* tumour size is coded as two indicators (`size1`: 20-50mm, `size2`: >50mm), grade as 0/1, and year of surgery as indicators for 1986-89 (`year1`) and 1990-93 (`year2`);
+* the data are split at random into a training set `dta_train` (2087 individuals) and a test set `dta_test` (895 individuals).
+
+```{r data}
+source("setup/rotterdam_setup.R")
+dim(dta_train); dim(dta_test)
+table(dta_train$status)
+```
+
+The candidate predictors used in all analyses are:
+
+```{r covs}
+covs <- c("year1", "year2", "age", "meno", "size1", "size2", "grade",
+          "nodes", "pgr", "er", "hormon", "chemo")
+```
+
+In `dta_train`, `status` is 1 for death and 0 for censoring. The `status2` variable separates the two kinds of censoring: 1 for death, -1 for censoring before 10 years, and 0 for the administrative censoring imposed just after 10 years (at 3651 days). The `status2` variable is used in the joint survival SL, which models censoring as one of the outcome states.
+
+```{r status}
+with(dta_train, table(status, status2))
+```
+
+## Censoring weights for evaluation in the test data
+
+All the performance measures we use in the test data need inverse probability of censoring weights. `setup/censoring_weights_KM.R` estimates these with the Kaplan-Meier estimator of the censoring distribution in the test data, which assumes that censoring is independent of the covariates. It creates:
+
+* `dta_test$cens.wt`: the weight for each person at their own event or censoring time (used for the Brier score);
+* `wt_matrix_eventsonly`: a matrix of weights for each person at each event time (used for the C-index and the AUC).
+
+```{r cens-weights}
+source("setup/functions.R")
+source("setup/censoring_weights_KM.R")
+```
+
+The repository also has files that estimate these weights with a SL for the censoring distribution, which allows censoring to depend on covariates (`censoring_weights_discretetime_SL.R`, `censoring_weights_continuoustime_SL_Westling.R` and `censoring_weights_continuoustime_SL_MunchGerds.R`, all in `setup/`). Source one of these in place of `censoring_weights_KM.R` above to use it.
+
+## Measures of predictive performance
+
+We assess the predicted 10-year risks obtained using each method using the following measures:
+
+* the Brier score at 10 years, and the scaled Brier score (index of prediction accuracy, IPA), which compares the Brier score with that of a null model;
+* Uno's C-index up to 10 years;
+* the cumulative/dynamic AUCt at 10 years.
+* a calibration plot: individuals are grouped by tenths of predicted risk, and the mean predicted risk in each group is plotted against the Kaplan-Meier estimate of the 10-year risk in that group.
+
+The functions `Brier`, `ipa`, `c_index_ties` and `wCD_AUCt` are in `setup/functions.R`. The helper function `evaluate_risk()` shown below collects all four measures for a vector of predicted risks), and is used throughout the vignette.
+
+```{r eval-fn}
+max.event.time <- max(dta_test$time[dta_test$status == 1])
+
+evaluate_risk <- function(risk.pred, method) {
+  data.frame(
+    method   = method,
+    Brier    = Brier(time = dta_test$time, status = dta_test$status, risk = risk.pred,
+                     seq.time = 10, weights = dta_test$cens.wt),
+    IPA      = ipa(time = dta_test$time, status = dta_test$status, risk = risk.pred,
+                   seq.time = 10, weights = dta_test$cens.wt),
+    C_index  = 100 * as.numeric(c_index_ties(time = dta_test$time, status = dta_test$status,
+                                             risk = risk.pred, tau = 10,
+                                             weightmatrix = wt_matrix_eventsonly)),
+    AUC      = 100 * wCD_AUCt(time = dta_test$time, status = dta_test$status, risk = risk.pred,
+                              seq.time = max.event.time, plot = FALSE,
+                              weightmatrix = wt_matrix_eventsonly)$AUCt$AUC
+  )
+}
+
+results <- list()
+```
+
+
+# Discrete-time super learner by hand
+
+1. Dividing data into $K$ folds.
+2. Cross-validation of candidate learners: fit each candidate learner in each training set $D_{-k}$.
+3. Obtaining cross-validated estimates: use the fitted learners to obtain cross-validated predictions in each validation set $D_k$;
+4. Estimating the mean expected loss (cross-validated risk) of each learner, which gives the non-ensemble SL;
+5. Deriving an ensemble: for the ensemble SL, find the weighted combination of learners that minimises the loss, then refit the learners on the full training data to make predictions.
+
+For the discrete-time SL the follow-up is split into time periods, and each candidate learner models the discrete-time hazard $Q(t|X)$, the probability of death in period $t$ given survival to its start. We split follow-up into periods of length 0.1 years, and use the following four candidate learners for $Q(t|X)$:
+
+1. logistic regression with no covariates (the mean)
+2. logistic regression including $time$, $time^2$ and $time^3$, and the covariates
+3. logistic regression as in 2, with the Lasso (penalty chosen by cross-validation within each training set)
+4. a random forest (`ranger`) including time and the covariates
+
+## Step 1: Dividing data into $K$ folds.
+
+Folds are defined for individuals, so all of a person's rows in the long data set are in the same fold.
+
+```{r dt-folds}
+n <- nrow(dta_train)
+n.fold <- 5
+set.seed(1430)
+dta_train$cv.group <- cut(runif(n, 0, n.fold), breaks = seq(0, n.fold, 1),
+                          include.lowest = TRUE, labels = FALSE)
+table(dta_train$cv.group)
+```
+
+## Data in discrete-time format
+
+We now put the training data `dta_train` into the discrete-time format. `dta_train_split` has one row per person per period at risk, with the indicator `status` of death in that period. This is the data used to fit the learners.
+
+We also create `dta_train_haz`, which has one row per person for *every* period up to 10 years, including periods after the person's event or censoring time. This data set is used to store the predicted hazards in all periods, which we need to calculate each person's predicted $S(10|X)$.
+
+```{r dt-data}
+grid <- seq(0, max(dta_train$time), 0.1)
+
+dta_train_split <- survSplit(Surv(time, status) ~ ., data = dta_train, cut = grid,
+                             start = "tstart", end = "tstop", event = "status")
+dta_train_split$tstart2 <- dta_train_split$tstart^2
+dta_train_split$tstart3 <- dta_train_split$tstart^3
+
+dta_train_haz <- merge(dta_train, data.frame(tstart = grid))
+dta_train_haz <- dta_train_haz[order(dta_train_haz$pid, dta_train_haz$tstart), ]
+dta_train_haz$tstart2 <- dta_train_haz$tstart^2
+dta_train_haz$tstart3 <- dta_train_haz$tstart^3
+
+nrow(dta_train_split); nrow(dta_train_haz)
+```
+
+A person's predicted survival at 10 years is the cumulative product of $1-\hat Q(t|X)$ over their rows of `dta_train_haz`, read off at the period starting at 9.9 years.
+
+## Steps 2 and 3: Cross-validation of candidate learners
+
+For each fold $k$, each of the candidate learners is fitted to the training set $D_{-k}$. It is then used to predict $\hat Q(t|X)$ for each person in the validation set $D_k$. We store the hazard in each period in which they were at risk (stored in `haz.pred`), which the hazard-based losses $L_{L2}$ and $L_{loglik}$ need, and the survival probability at 10 years (stored in `surv.pred`), which the IPCW loss $L_{IPCW}$ needs.
+
+```{r dt-cv}
+set.seed(1343)
+learner.names <- c("1. GLM: mean only", "2. GLM: time+covariates",
+                   "3. GLM lasso: time+covariates", "4. Random forest: time+covariates")
+n.methods <- length(learner.names)
+haz.pred  <- matrix(nrow = nrow(dta_train_split), ncol = n.methods)  # at-risk rows only
+surv.pred <- matrix(nrow = n, ncol = n.methods)                      # one row per person
+
+for (i in 1:n.fold) {
+  cv.train <- dta_train_split[dta_train_split$cv.group != i, ] #data used to fit models
+  cv.valid <- dta_train_haz[dta_train_haz$cv.group == i, ]   #validation data - note this has 1 row for each time for each person (including times after the observed event/cens time)
+  
+  at.risk <- cv.valid$tstart < cv.valid$time # periods in which at risk
+  
+  cv.valid.rows<- dta_train$cv.group==i #used for storing results
+  
+  # fit each learner in D_{-k} and predict hazards for every period in D_k
+  haz.all <- matrix(nrow = nrow(cv.valid), ncol = n.methods)
+  
+  #method 1: glm with no covariates
+  method.glm0<-glm(status~1,data=cv.train,family = "binomial")
+  haz.all[,1]<-predict(method.glm0,newdata=cv.valid,type="response")
+  haz.pred[dta_train_split$cv.group==i,1]<-haz.all[,1][at.risk]
+  surv.pred[dta_train$cv.group==i,1]<-ave(1-haz.all[,1],cv.valid$pid,FUN=cumprod)[cv.valid$tstart==9.9]
+  
+  #method 2: glm including time plus covariates
+  method.glm1<-glm(as.formula(paste("status ~ tstart+tstart2+tstart3+", paste(covs, collapse = "+"))),
+                   data=cv.train,family = "binomial")
+  haz.all[,2]<-predict(method.glm1,newdata=cv.valid,type="response")
+  haz.pred[dta_train_split$cv.group==i,2]<-haz.all[,2][at.risk]
+  surv.pred[dta_train$cv.group==i,2]<-ave(1-haz.all[,2],cv.valid$pid,FUN=cumprod)[cv.valid$tstart==9.9]
+
+  #method 3: lasso
+  xmat.cv.train<-model.matrix(method.glm1)[,-1]
+  xmat.cv.valid<-model.matrix(method.glm1,data=cv.valid)[,-1]
+  method.lasso <- cv.glmnet(x=xmat.cv.train,y=cv.train$status,family = "binomial",alpha=1)
+  haz.all[,3]<-predict(method.lasso, newx = xmat.cv.valid, s = "lambda.min",type="response")
+  haz.pred[dta_train_split$cv.group==i,3]<-haz.all[,3][at.risk]
+  surv.pred[dta_train$cv.group==i,3]<-ave(1-haz.all[,3],cv.valid$pid,FUN=cumprod)[cv.valid$tstart==9.9]
+  
+  #method 4: random forest
+  method.rf <- ranger(as.formula(paste("status ~ tstart+", paste(covs, collapse = "+"))),
+                      data=cv.train,oob.error = FALSE)
+  haz.all[,4] <- predict(method.rf, data = cv.valid)$predictions
+  haz.pred[dta_train_split$cv.group==i,4]<-haz.all[,4][at.risk]
+  surv.pred[dta_train$cv.group==i,4]<-ave(1-haz.all[,4],cv.valid$pid,FUN=cumprod)[cv.valid$tstart==9.9]
+  
+}
+```
+
+## Step 4: Estimating the mean expected loss (cross-validated risk) of each learner
+
+We calculate the three loss functions in the paper for each learner in each validation fold.
+
+* $L_{L2}$: the squared difference between the period-specific event indicator and the predicted hazard, over the periods in which a person is at risk.
+* $L_{loglik}$: the negative Bernoulli log-likelihood for the hazard, over the same periods.
+* $L_{IPCW}$: the IPCW Brier score, i.e. the squared difference between $I(T>10)$ and $\hat S(10|X)$, among people whose status at 10 years is observed, weighted by the inverse of the Kaplan-Meier estimate of the censoring survival function $\hat G$. This assumes censoring is independent of covariates. As in the paper, $\hat G$ is estimated in the validation fold.
+
+```{r dt-loss}
+#storing expected loss from each method and each fold
+loss.L2<-matrix(nrow=n.fold,ncol=n.methods)
+loss.loglik<-matrix(nrow=n.fold,ncol=n.methods)
+loss.ipcw<-matrix(nrow=n.fold,ncol=n.methods)
+
+#storing censoring weights
+cens.wt<-rep(NA,n)
+
+for (i in 1:n.fold) {
+  
+  cv.train <- dta_train_split[dta_train_split$cv.group != i, ] #data used to fit models
+  cv.valid <- dta_train_haz[dta_train_haz$cv.group == i, ]   #validation data - note this has 1 row for each time for each person (including times after the observed event/cens time)
+  
+  at.risk <- cv.valid$tstart < cv.valid$time # periods in which at risk
+  
+  cv.valid.1row<-dta_train[dta_train$cv.group==i,]#validation data with 1 row per person
+  cv.valid.atrisk<-cv.valid[at.risk,] #validation data, for at risk periods
+  cv.valid.rows<- dta_train$cv.group==i #used for storing results
+  cv.valid.atrisk.rows<- dta_train_split$cv.group==i #used for storing results
+
+  # censoring weights 1/G(min(T,10)) from Kaplan-Meier in the validation fold
+  cens.km<-survfit(Surv(time,1-status)~1,data=cv.valid.1row)
+  G <- stepfun(cens.km$time, c(1, cens.km$surv))
+  cens.wt[cv.valid.rows] <- 1 / G(pmin(cv.valid.1row$time, 10))
+  
+  for(j in 1:n.methods){
+    
+    h <- haz.pred[cv.valid.atrisk.rows,j]
+    #L2 loss
+    loss.L2[i,j]<-mean((cv.valid.atrisk$status-h)^2)
+
+    #loglik loss
+    loss.loglik[i,j]<--mean((log(h)^cv.valid.atrisk$status)*
+                        (log(1-h)^(1-cv.valid.atrisk$status)))
+    
+    #ipcw loss
+    observed <-  cv.valid.1row$status==1 | (cv.valid.1row$status==0 & cv.valid.1row$time>10)
+    loss.ipcw[i,j]<-mean(cens.wt[cv.valid.rows]*observed*
+                           (I(cv.valid.1row$time>10)-surv.pred[cv.valid.rows,j])^2)
+  }
+}
+
+mean.loss <- cbind(L2 = colMeans(loss.L2), loglik = colMeans(loss.loglik),
+                   IPCW = colMeans(loss.ipcw))
+rownames(mean.loss) <- learner.names
+round(mean.loss, 5)
+
+```
+
+The non-ensemble SL is the learner with the smallest mean expected loss, which may differ between loss functions. Using the L2 and loglik loss functions the selected learner would be the random forest, whereas using the IPCW loss function, the logistic regression with lasso would be the selected learner.
+
+## Step 5: Deriving an ensemble SL
+
+The ensemble weights are found with a regression on a scale that matches the loss function.
+
+**$L_{L2}$ loss.** Regress the event indicators on the cross-validated hazards from each learner with non-negative least squares and no intercept, using the long data, then scale the coefficients to sum to 1.
+
+```{r dt-ens-L2}
+ensemble.L2 <- nnls(A = haz.pred, b = dta_train_split$status)
+weights.L2 <- ensemble.L2$x / sum(ensemble.L2$x)
+```
+
+**$L_{loglik}$ loss.** Fit a logistic regression with no intercept of the event indicators on the logit of the cross-validated hazards. As Polley and van der Laan note, the coefficients do not need to be constrained and there is no need to scale the coefficients at the end.
+
+```{r dt-ens-loglik}
+g.haz <- log(haz.pred/(1-haz.pred))
+ensemble.loglik <- glm(dta_train_split$status ~ -1 + g.haz, family = "binomial")
+weights.loglik <- unname(coef(ensemble.loglik))
+```
+
+**$L_{IPCW}$ loss.** Among people whose status at 10 years is observed, regress $I(T>10)$ on the cross-validated $\hat S(10|X)$ from each learner by weighted non-negative least squares, with the censoring weights, then scale the coefficients to sum to 1. `nnls` has no weights argument, so we multiply the outcome and the explanatory variables by the square root of the weights. See <https://stackoverflow.com/questions/47888996/weighted-nonnegative-least-squares-in-r>.
+
+```{r dt-ens-ipcw}
+observed <- dta_train$status == 1 | (dta_train$status == 0 & dta_train$time > 10)
+sw  <- sqrt(cens.wt[observed])
+ensemble.ipcw <- nnls(A = surv.pred[observed, ] * sw, b = as.numeric(dta_train$time[observed] > 10) * sw)
+weights.ipcw <- ensemble.ipcw$x / sum(ensemble.ipcw$x)
+```
+
+We can look at the weights for ensembles based on different loss functions - see below. For example, using the L2 loss function results in an ensemble SL that places a weight of `r round(weights.L2[1], 3)` on the logistic regression without covariates, `r round(weights.L2[2], 3)` on the logistic regression including time and the covariates, `r round(weights.L2[3], 3)` weight on the lasso logistic regression, and a weight of `r round(weights.L2[4], 3)` on the random forest. As noted above, the weights are not constrained under the loglik loss function.
+
+```{r dt-weights}
+ensemble.weights <- cbind(L2 = weights.L2, loglik = weights.loglik, IPCW = weights.ipcw)
+rownames(ensemble.weights) <- learner.names
+round(ensemble.weights, 3)
+```
+
+## Predictions in the test data
+
+Each learner is refitted on the full training data and used to predict hazards for every period for each person in the test data. The ensemble weights are then applied: to the hazards for $L_{L2}$, to the logit hazards for $L_{loglik}$, and to the survival probabilities for $L_{IPCW}$.
+
+```{r dt-refit}
+set.seed(1735)
+#generate test data in the long format needed to obtain predictions
+dta_test_haz <- merge(dta_test, data.frame(tstart = grid))
+dta_test_haz <- dta_test_haz[order(dta_test_haz$pid, dta_test_haz$tstart), ]
+dta_test_haz$tstart2 <- dta_test_haz$tstart^2
+dta_test_haz$tstart3 <- dta_test_haz$tstart^3
+
+#storing predicted hazards from each method
+haz.test <- matrix(nrow = nrow(dta_test_haz), ncol = n.methods)
+
+#storing predicted survival probabilities from each method
+n.test<-dim(dta_test)[1]
+surv.test<-matrix(nrow=n.test,ncol=n.methods)
+
+#method 1: glm with no covariates
+method.glm0<-glm(status~1,data=dta_train_split,family = "binomial")
+haz.test[,1]<-predict(method.glm0,newdata=dta_test_haz,type="response")
+surv.test[,1]<-ave(1-haz.test[,1],dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#method 2: glm including time plus covariates
+method.glm1<-glm(as.formula(paste("status ~ tstart+tstart2+tstart3+", paste(covs, collapse = "+"))),
+                 data=dta_train_split,family = "binomial")
+haz.test[,2]<-predict(method.glm1,newdata=dta_test_haz,type="response")
+surv.test[,2]<-ave(1-haz.test[,2],dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#method 3: lasso
+xmat.train<-model.matrix(method.glm1)[,-1]
+xmat.test<-model.matrix(delete.response(terms(method.glm1)), data = dta_test_haz)[, -1]
+method.lasso <- cv.glmnet(x=xmat.train,y=dta_train_split$status,family = "binomial",alpha=1)
+haz.test[,3]<-predict(method.lasso, newx = xmat.test, s = "lambda.min",type="response")
+surv.test[,3]<-ave(1-haz.test[,3],dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#---
+#method 4: random forest
+method.rf <- ranger(as.formula(paste("status ~ tstart+", paste(covs, collapse = "+"))),
+                    data=dta_train_split,oob.error = FALSE)
+haz.test[,4] <- predict(method.rf, data = dta_test_haz)$predictions
+surv.test[,4]<-ave(1-haz.test[,4],dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+```
+
+```{r dt-ensemble-pred}
+#ensemble SL based on L2 loss function
+surv.SL.L2 <- ave(1-haz.test %*% weights.L2,dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#ensemble SL based on loglik loss function
+logit<-function(x){log(x/(1-x))}
+expit<-function(x){exp(x)/(1+exp(x))}
+surv.SL.loglik <- ave(1-expit(logit(haz.test) %*% weights.loglik),dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#ensemble SL based on ipcw
+surv.SL.ipcw   <- surv.test %*% weights.ipcw
+
+#obtaining measures of predictive performance
+results$dt.L2     <- evaluate_risk(1 - surv.SL.L2,     "Discrete-time SL by hand: L2 loss")
+results$dt.loglik <- evaluate_risk(1 - surv.SL.loglik, "Discrete-time SL by hand: loglik loss")
+results$dt.ipcw   <- evaluate_risk(1 - surv.SL.ipcw,   "Discrete-time SL by hand: IPCW loss")
+```
+
+# Joint survival super learner (Munch and Gerds) by hand
+
+## Overview
+
+At any time $t$ a person is in one of three observed states: event-free and uncensored ($s=0$), observed to have had the event ($s=1$), or censored ($s=-1$). Given a candidate learner $j$ for the cumulative hazard of the event, $\Lambda(t|X)$, and a candidate learner $j'$ for the cumulative hazard of censoring, $\Gamma(t|X)$, the probabilities of being in each state are:
+
+$$F(t,0,X)=\exp\{-\Lambda(t|X)-\Gamma(t|X)\},\quad
+F(t,1,X)=\int_0^t F(u^-,0,X)\,\Lambda(du|X),\quad
+F(t,-1,X)=\int_0^t F(u^-,0,X)\,\Gamma(du|X).$$
+
+The loss function is the integrated Brier score over the three states, from 0 to $\tau=10$ years:
+$$\int_0^{\tau}\sum_{s\in\{-1,0,1\}}\{F(t,s,X)-I(\eta(t)=s)\}^2\,dt,$$
+where $\eta(t)$ is the person's observed state at time $t$. The mean expected loss is obtained for the pair of candidate learners $(j,j^{\prime})$. The SL selects the pair with the smallest cross-validated loss and predicts $S(10|X)$ using the selected event learner.
+
+We use the same four candidate learners for the event and for censoring: Nelson-Aalen, Cox regression, Cox regression with the Lasso, and a random survival forest. This gives 16 pairs. Administrative censoring just after 10 years is outside the interval $(0,10]$, so the censoring learners model only censoring before 10 years (`status2 == -1`).
+
+Each learner's predicted cumulative hazard is evaluated on a common time grid, which is all distinct observed times up to 10 years in the training set of that fold (noting that the administrative censoring time is set to just after 10 years). The integrals are then approximated by sums over this grid.
+
+## SL steps 1-4: cross-validated integrated Brier score for each pair
+
+```{r jss-cv}
+set.seed(2232)
+IBS <- matrix(nrow=5,ncol=16)
+
+#cross-validation loop
+for(i in 1:5){
+  
+  train <- dta_train[!dta_train$cv.group==i,]
+  test <- dta_train[dta_train$cv.group==i,]
+  n.test <- dim(test)[1]
+  
+  #unique event/censoring times in training data
+  train.times <- sort(unique(train$time))
+  train.times <- train.times[train.times<=10]
+  n.tt <- length(train.times)
+  
+  #---
+  #Nelson-Aalen
+  
+  #for event
+  method.na.event <- coxph(Surv(time,status2==1)~1,data=train,x=TRUE)
+  chaz.na.event <- predictCox(method.na.event,newdata=test,times=train.times,type="cumhazard")$cumhazard
+  haz.na.event <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.na.event[x,]))}))
+  
+  #censoring
+  method.na.cens <- coxph(Surv(time,status2==-1)~1,data=train,x=TRUE)
+  chaz.na.cens <- predictCox(method.na.cens,newdata=test,times=train.times,type="cumhazard")$cumhazard
+  haz.na.cens <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.na.cens[x,]))}))
+  
+  #---
+  #Cox model
+  
+  #for event
+  method.coxph.event <- coxph(as.formula(paste("Surv(time,status2==1) ~ ", paste(covs, collapse = "+"))),
+                              data=train,x=TRUE)
+  chaz.coxph.event <- predictCox(method.coxph.event,newdata=test,times=train.times,type="cumhazard")$cumhazard
+  haz.coxph.event <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.coxph.event[x,]))}))
+    
+  #for censoring
+  method.coxph.cens <- coxph(as.formula(paste("Surv(time,status2==-1) ~ ", paste(covs, collapse = "+"))),
+                             data=train,x=TRUE)
+  chaz.coxph.cens <- predictCox(method.coxph.cens,newdata=test,times=train.times,type="cumhazard")$cumhazard
+  haz.coxph.cens <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.coxph.cens[x,]))}))
+  
+  #---
+  #Cox with lasso
+  
+  #for event
+  xmat.train <- as.matrix(train[,covs])
+  xmat.test <- as.matrix(test[,covs])
+  method.coxlasso.event  <-  cv.glmnet(x=xmat.train,y=Surv(train$time,train$status2==1),family = "cox",alpha=1,type.measure = "C")
+  sf.event  <-  survfit(method.coxlasso.event, s = "lambda.min", x = xmat.train,
+                    y = Surv(train$time, train$status2 == 1), newx = xmat.test)
+  chaz.coxlasso.event  <-  t(apply(sf.event$cumhaz, 2, function(x) stepfun(sf.event$time, c(0, x))(train.times)))
+  haz.coxlasso.event <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.coxlasso.event[x,]))}))
+
+  #for censoring
+  method.coxlasso.cens  <-  cv.glmnet(x=xmat.train,y=Surv(train$time,train$status2==-1),family = "cox",alpha=1,type.measure = "C")
+  sf.cens  <-  survfit(method.coxlasso.cens, s = "lambda.min", x = xmat.train,
+                    y = Surv(train$time, train$status2 == -1), newx = xmat.test)
+  chaz.coxlasso.cens  <-  t(apply(sf.cens$cumhaz, 2, function(x) stepfun(sf.cens$time, c(0, x))(train.times)))
+  haz.coxlasso.cens <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.coxlasso.cens[x,]))}))
+  
+  #---
+  #survival random forest
+  
+  #for event
+  method.rfsrc.event  <-  rfsrc(as.formula(paste("Surv(time,status) ~ ", paste(covs, collapse = "+"))),
+                                data = train,ntime=0)
+  pred.rfsrc.event <- predict(method.rfsrc.event, newdata=test, importance='none')
+  chaz.rfsrc.event <- matrix(nrow=n.test,ncol=length(train.times))
+  for(id in 1:n.test){
+    step.rfsrc.event <- stepfun(pred.rfsrc.event$time.interest,c(0,pred.rfsrc.event$chf[id,]))
+    chaz.rfsrc.event[id,] <- step.rfsrc.event(train.times)
+  }
+  haz.rfsrc.event <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.rfsrc.event[x,]))}))
+
+  #for censoring
+  train$status.cens <- ifelse(train$status2==-1,1,0)
+  test$status.cens <- ifelse(test$status2==-1,1,0)
+  method.rfsrc.cens  <-  rfsrc(as.formula(paste("Surv(time,status.cens) ~ ", paste(covs, collapse = "+"))),
+                               data = train,ntime=0)
+  pred.rfsrc.cens <- predict(method.rfsrc.cens, newdata=test, importance='none')
+  chaz.rfsrc.cens <- matrix(nrow=n.test,ncol=length(train.times))
+  for(id in 1:n.test){
+    step.rfsrc.cens <- stepfun(pred.rfsrc.cens$time.interest,c(0,pred.rfsrc.cens$chf[id,]))
+    chaz.rfsrc.cens[id,] <- step.rfsrc.cens(train.times)
+  }
+  haz.rfsrc.cens <- t(sapply(1:n.test,FUN=function(x){diff(c(0,chaz.rfsrc.cens[x,]))}))
+  
+  #---
+  #F functions for each combination
+
+  #arrays of cumulative hazards from each model
+  chaz.all.event <- array(cbind(chaz.na.event,chaz.coxph.event,chaz.coxlasso.event,chaz.rfsrc.event),
+                        dim=c(n.test,n.tt,4))
+  chaz.all.cens <- array(cbind(chaz.na.cens,chaz.coxph.cens,chaz.coxlasso.cens,chaz.rfsrc.cens),
+                        dim=c(n.test,n.tt,4))
+  
+  #arrays of hazards from each model
+  haz.all.event <- array(cbind(haz.na.event,haz.coxph.event,haz.coxlasso.event,haz.rfsrc.event),
+                        dim=c(n.test,n.tt,4))
+  haz.all.cens <- array(cbind(haz.na.cens,haz.coxph.cens,haz.coxlasso.cens,haz.rfsrc.cens),
+                       dim=c(n.test,n.tt,4))
+  
+  
+  #overall event-free survival
+  #This contains a matrix of cumulative incidences for each person, at each time,
+  #and for each of the 16 combinations of models for event and censoring 
+  F.none <- array(dim=c(n.test,n.tt,16))
+  m <- 1
+  for(j in 1:4){
+    for(k in 1:4){
+      F.none[,,m] <- exp(-chaz.all.event[,,j]-chaz.all.cens[,,k]) 
+      m <- m+1
+    }
+  }
+
+  #lags of F.none, used in the next step
+  
+  chaz.all.event.lags <- array(cbind(cbind(rep(0,n.test),chaz.na.event[,-n.tt]),
+                                   cbind(rep(0,n.test),chaz.coxph.event[,-n.tt]),
+                                   cbind(rep(0,n.test),chaz.coxlasso.event[,-n.tt]),
+                                   cbind(rep(0,n.test),chaz.rfsrc.event[,-n.tt])),
+                        dim=c(n.test,length(train.times),4))
+  chaz.all.cens.lags <- array(cbind(cbind(rep(0,n.test),chaz.na.cens[,-n.tt]),
+                                   cbind(rep(0,n.test),chaz.coxph.cens[,-n.tt]),
+                                   cbind(rep(0,n.test),chaz.coxlasso.cens[,-n.tt]),
+                                   cbind(rep(0,n.test),chaz.rfsrc.cens[,-n.tt])),
+                             dim=c(n.test,n.tt,4))
+  lagF.none <- array(dim=c(n.test,n.tt,16))
+  m <- 1
+  for(j in 1:4){
+    for(k in 1:4){
+      lagF.none[,,m] <- exp(-chaz.all.event.lags[,,j]-chaz.all.cens.lags[,,k]) 
+      m <- m+1
+    }
+  }
+  
+  #1: event-na, cens-na
+  #2: event-na, cens-cox
+  #3: event-na, cens-coxlasso
+  #4: event-na, cens-rfsrc
+  #5: event-cox, cens-na
+  #6: event-cox, cens-cox
+  #7: event-cox, cens-coxlasso
+  #8: event-cox, cens-rfsrc
+  #9: event-coxlasso, cens-na
+  #10: event-coxlasso, cens-cox
+  #11: event-coxlasso, cens-coxlasso
+  #12: event-coxlasso, cens-rfsrc
+  #13: event-rfsrc, cens-na
+  #14: event-rfsrc, cens-cox
+  #15: event-rfsrc, cens-coxlasso
+  #16: event-rfsrc, cens-rfsrc
+  
+  
+  #cumulative incidence for event
+  F.event <- array(dim=c(n.test,n.tt,16))
+  for(j in 1:16){
+    # print(j)
+    event.model <- ceiling(j/4)
+    F.event[,,j] <- t(sapply(1:n.test,
+                    FUN=function(x){cumsum(lagF.none[x,,j]*haz.all.event[x,,event.model])}))
+  }
+  
+  # above uses combination of models (1-16) -- event model (1-4)
+  # 1,2,3,4 -- 1,1,1,1
+  # 5,6,7,8 -- 2,2,2,2
+  # 9,10,11,12 -- 3,3,3,3
+  # 13,14,15,16 -- 4,4,4,4
+  
+  #cumulative incidence for censoring
+  F.cens <- array(dim=c(n.test,n.tt,16))
+  for(j in 1:16){
+    # print(j)
+    cens.model <- (j-1)%%4+1
+    F.cens[,,j] <- t(sapply(1:n.test,
+                           FUN=function(x){cumsum(lagF.none[x,,j]*haz.all.cens[x,,cens.model])}))
+  }
+  
+  # above uses combination of models (1-16) -- cens model (1-4)
+  # 1,2,3,4 -- 1,2,3,4
+  # 5,6,7,8 -- 1,2,3,4
+  # 9,10,11,12 -- 1,2,3,4
+  # 13,14,15,16 -- 1,2,3,4
+  
+  #---
+  #indicators of which state a person is in at each time, denoted eta(t)
+  
+  eta.event <- t(sapply(1:n.test,FUN=function(x){I(test$time[x]<=train.times & test$status2[x]==1)}))
+  eta.cens <- t(sapply(1:n.test,FUN=function(x){I(test$time[x]<=train.times & test$status2[x]==-1)}))
+  eta.none <- t(sapply(1:n.test,FUN=function(x){I(test$time[x]>train.times)}))
+  
+  #---
+  #Brier scores
+  
+  #Brier score over all three outcomes
+  B <- array(dim=c(n.test,n.tt,16))
+  for(j in 1:16){
+    B[,,j] <- (F.event[,,j]-eta.event)^2+(F.cens[,,j]-eta.cens)^2+(F.none[,,j]-eta.none)^2
+  }
+  
+  #integrated Brier score up to the last time point (10 years)
+  Bsum <- matrix(nrow=n.test,ncol=16)
+  for(j in 1:16){
+    Bsum[,j] <- B[,,j]%*%diff(c(0,train.times))
+  }
+
+  #mean integrated Brier score
+  IBS[i,] <- colMeans(Bsum)
+ 
+}
+
+IBS.cv <- matrix(colMeans(IBS),nrow=4,ncol=4,byrow=T)
+rownames(IBS.cv) <- paste0("event-",c("na","cox","coxlasso","rfsrc"))
+colnames(IBS.cv) <- paste0("cens-",c("na","cox","coxlasso","rfsrc"))
+
+IBS.cv
+
+```
+
+The selected pair of learners (i.e. the pair with the smallest cross-validated loss) is the random survival forest for the event and Cox regression for censoring. The selected event learner (here the random survival forest) is refitted on the full training data and used to predict $S(10|X)$ in the test data. The selected censoring learner is not used for prediction.
+
+```{r jss-predict}
+set.seed(1)
+rfsrc.fit <- rfsrc(as.formula(paste("Surv(time, status) ~ ", paste(covs, collapse = "+"))),
+                   data = dta_train, ntime = 0)
+rfsrc.pred <- predict(rfsrc.fit, newdata = dta_test, importance = "none")
+
+# survival at 10 years, read off the step function of predicted survival
+surv10.rsf <- apply(rfsrc.pred$survival, 1, function(x)
+  stats::approx(c(0, rfsrc.pred$time.interest), c(1, x),
+                method = "constant", xout = 10, rule = 2)$y)
+risk.rsf <- 1 - surv10.rsf
+results$rsf <- evaluate_risk(risk.rsf, "Munch & Gerds SL (= RSF): by hand")
+```
+
+# Results
+
+The table below brings together the performance measures in the test data (C-index and AUC(t) are shown as percentages). 
+
+```{r results}
+knitr::kable(bind_rows(results), digits = c(0, 3, 1, 1, 1), row.names = FALSE,
+             col.names = c("Prediction method", "Brier score", "Scaled Brier (IPA)",
+                           "C-index", "AUC(10)"))
+```
+
+# Session information
+
+```{r session, cache=FALSE}
+sessionInfo()
+```
