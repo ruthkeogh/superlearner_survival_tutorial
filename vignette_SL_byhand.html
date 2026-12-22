@@ -1502,7 +1502,7 @@ developers. The aim is to make each step of the algorithm explicit:</p>
 <li>the <strong>discrete-time SL</strong> of Polley and van der Laan
 (2011), with all three loss functions outlined in the paper (Section
 3);</li>
-<li>the <strong>joint survival SL</strong> of Munch and Gerds (2025), a
+<li>the <strong>joint survival SL</strong> of Munch and Gerds (2026), a
 continuous-time non-ensemble SL (Section 4).</li>
 </ul>
 <p>The companion vignette <code>vignette_SL_packages.Rmd</code> fits the
@@ -1628,7 +1628,7 @@ Kaplan-Meier estimate of the 10-year risk in that group.</li>
 <code>c_index_ties</code> and <code>wCD_AUCt</code> are in
 <code>setup/functions.R</code>. The helper function
 <code>evaluate_risk()</code> shown below collects all four measures for
-a vector of predicted risks), and is used throughout the vignette.</p>
+a vector of predicted risks, and is used throughout the vignette.</p>
 <pre class="r"><code>max.event.time &lt;- max(dta_test$time[dta_test$status == 1])
 
 evaluate_risk &lt;- function(risk.pred, method) {
@@ -1685,14 +1685,14 @@ into <span class="math inline">\(K\)</span> folds.</h2>
 <p>Folds are defined for individuals, so all of a person’s rows in the
 long data set are in the same fold.</p>
 <pre class="r"><code>n &lt;- nrow(dta_train)
-n.fold &lt;- 5
+n.fold &lt;- 10
 set.seed(1430)
 dta_train$cv.group &lt;- cut(runif(n, 0, n.fold), breaks = seq(0, n.fold, 1),
                           include.lowest = TRUE, labels = FALSE)
 table(dta_train$cv.group)</code></pre>
 <pre><code>## 
-##   1   2   3   4   5 
-## 428 412 419 421 407</code></pre>
+##   1   2   3   4   5   6   7   8   9  10 
+## 201 227 195 217 196 223 214 207 219 188</code></pre>
 </div>
 <div id="data-in-discrete-time-format" class="section level2" number="3.2">
 <h2><span class="header-section-number">3.2</span> Data in discrete-time
@@ -1834,8 +1834,8 @@ for (i in 1:n.fold) {
     loss.L2[i,j]&lt;-mean((cv.valid.atrisk$status-h)^2)
 
     #loglik loss
-    loss.loglik[i,j]&lt;--mean((log(h)^cv.valid.atrisk$status)*
-                        (log(1-h)^(1-cv.valid.atrisk$status)))
+    loss.loglik[i,j]&lt;--mean((cv.valid.atrisk$status*log(h))+
+                        ((1-cv.valid.atrisk$status)*log(1-h)))
     
     #ipcw loss
     observed &lt;-  cv.valid.1row$status==1 | (cv.valid.1row$status==0 &amp; cv.valid.1row$time&gt;10)
@@ -1849,10 +1849,10 @@ mean.loss &lt;- cbind(L2 = colMeans(loss.L2), loglik = colMeans(loss.loglik),
 rownames(mean.loss) &lt;- learner.names
 round(mean.loss, 5)</code></pre>
 <pre><code>##                                        L2  loglik    IPCW
-## 1. GLM: mean only                 0.25067 1.30903 0.24767
-## 2. GLM: time+covariates           0.24989 1.32102 0.22821
-## 3. GLM lasso: time+covariates     0.24989 1.31642 0.22803
-## 4. Random forest: time+covariates 0.23939 1.09959 0.38815</code></pre>
+## 1. GLM: mean only                 0.25090 1.31036 0.24777
+## 2. GLM: time+covariates           0.25014 1.32255 0.22751
+## 3. GLM lasso: time+covariates     0.25014 1.31793 0.22736
+## 4. Random forest: time+covariates 0.23981 1.10495 0.38854</code></pre>
 <p>The non-ensemble SL is the learner with the smallest mean expected
 loss, which may differ between loss functions. Using the L2 and loglik
 loss functions the selected learner would be the random forest, whereas
@@ -1871,13 +1871,27 @@ data, then scale the coefficients to sum to 1.</p>
 <pre class="r"><code>ensemble.L2 &lt;- nnls(A = haz.pred, b = dta_train_split$status)
 weights.L2 &lt;- ensemble.L2$x / sum(ensemble.L2$x)</code></pre>
 <p><strong><span class="math inline">\(L_{loglik}\)</span>
-loss.</strong> Fit a logistic regression with no intercept of the event
-indicators on the logit of the cross-validated hazards. As Polley and
-van der Laan note, the coefficients do not need to be constrained and
-there is no need to scale the coefficients at the end.</p>
-<pre class="r"><code>g.haz &lt;- log(haz.pred/(1-haz.pred))
+loss.</strong> The coefficients can be estimated from a logistic
+regression with no intercept of the event indicators on the logit of the
+cross-validated hazards. Polley and van der Laan (2011) note that the
+coefficients do not need to be constrained and there is no need to scale
+the coefficients at the end. However, constraining the coefficients to
+be non-negative and to sum to 1 is what is done in the
+<code>SuperLearner</code> package using <code>method.NNloglik</code>.
+The constrained coefficients can be estimated using <code>glmnet</code>
+with no penalty (<code>lambda=0</code>) and the option
+<code>lower.limits=0</code>, and then scaling the coefficients to sum to
+1.</p>
+<pre class="r"><code># unconstrained coefficients
+g.haz &lt;- log(haz.pred/(1-haz.pred))
 ensemble.loglik &lt;- glm(dta_train_split$status ~ -1 + g.haz, family = &quot;binomial&quot;)
-weights.loglik &lt;- unname(coef(ensemble.loglik))</code></pre>
+weights.loglik &lt;- unname(coef(ensemble.loglik))
+
+# constrained coefficients
+ensemble.loglik.const &lt;- glmnet(x = g.haz, y = dta_train_split$status, family = &quot;binomial&quot;,
+              lambda = 0, lower.limits = 0, intercept = FALSE, standardize = FALSE)
+weights.loglik.temp &lt;- as.numeric(coef(ensemble.loglik.const))[-1]   # drop the (zero) intercept
+weights.loglik.const &lt;- weights.loglik.temp / sum(weights.loglik.temp)</code></pre>
 <p><strong><span class="math inline">\(L_{IPCW}\)</span> loss.</strong>
 Among people whose status at 10 years is observed, regress <span class="math inline">\(I(T&gt;10)\)</span> on the cross-validated <span class="math inline">\(\hat S(10|X)\)</span> from each learner by
 weighted non-negative least squares, with the censoring weights, then
@@ -1890,19 +1904,18 @@ ensemble.ipcw &lt;- nnls(A = surv.pred[observed, ] * sw, b = as.numeric(dta_trai
 weights.ipcw &lt;- ensemble.ipcw$x / sum(ensemble.ipcw$x)</code></pre>
 <p>We can look at the weights for ensembles based on different loss
 functions - see below. For example, using the L2 loss function results
-in an ensemble SL that places a weight of 0.334 on the logistic
-regression without covariates, 0.594 on the logistic regression
-including time and the covariates, 0 weight on the lasso logistic
-regression, and a weight of 0.072 on the random forest. As noted above,
-the weights are not constrained under the loglik loss function.</p>
-<pre class="r"><code>ensemble.weights &lt;- cbind(L2 = weights.L2, loglik = weights.loglik, IPCW = weights.ipcw)
+in an ensemble SL that places a weight of 0.287 on the logistic
+regression without covariates, 0.65 on the logistic regression including
+time and the covariates, 0 weight on the lasso logistic regression, and
+a weight of 0.063 on the random forest.</p>
+<pre class="r"><code>ensemble.weights &lt;- cbind(L2 = weights.L2, loglik = weights.loglik, loglik.const = weights.loglik.const, IPCW = weights.ipcw)
 rownames(ensemble.weights) &lt;- learner.names
 round(ensemble.weights, 3)</code></pre>
-<pre><code>##                                      L2 loglik  IPCW
-## 1. GLM: mean only                 0.334  0.211 0.267
-## 2. GLM: time+covariates           0.594  1.701 0.000
-## 3. GLM lasso: time+covariates     0.000 -1.121 0.471
-## 4. Random forest: time+covariates 0.072  0.276 0.263</code></pre>
+<pre><code>##                                      L2 loglik loglik.const  IPCW
+## 1. GLM: mean only                 0.287  0.198        0.191 0.258
+## 2. GLM: time+covariates           0.650  1.577        0.551 0.000
+## 3. GLM lasso: time+covariates     0.000 -0.984        0.000 0.488
+## 4. Random forest: time+covariates 0.063  0.276        0.258 0.253</code></pre>
 </div>
 <div id="predictions-in-the-test-data" class="section level2" number="3.6">
 <h2><span class="header-section-number">3.6</span> Predictions in the
@@ -1952,17 +1965,21 @@ surv.test[,4]&lt;-ave(1-haz.test[,4],dta_test_haz$pid,FUN=cumprod)[dta_test_haz$
 <pre class="r"><code>#ensemble SL based on L2 loss function
 surv.SL.L2 &lt;- ave(1-haz.test %*% weights.L2,dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
 
-#ensemble SL based on loglik loss function
+#ensemble SL based on loglik loss function (unconstrained coefficients)
 logit&lt;-function(x){log(x/(1-x))}
 expit&lt;-function(x){exp(x)/(1+exp(x))}
 surv.SL.loglik &lt;- ave(1-expit(logit(haz.test) %*% weights.loglik),dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#ensemble SL based on loglik loss function (constrained coefficients)
+surv.SL.loglik.const &lt;- ave(1-expit(logit(haz.test) %*% weights.loglik.const),dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
 
 #ensemble SL based on ipcw
 surv.SL.ipcw   &lt;- surv.test %*% weights.ipcw
 
 #obtaining measures of predictive performance
 results$dt.L2     &lt;- evaluate_risk(1 - surv.SL.L2,     &quot;Discrete-time SL by hand: L2 loss&quot;)
-results$dt.loglik &lt;- evaluate_risk(1 - surv.SL.loglik, &quot;Discrete-time SL by hand: loglik loss&quot;)
+results$dt.loglik &lt;- evaluate_risk(1 - surv.SL.loglik, &quot;Discrete-time SL by hand: loglik loss (unconstrained weights)&quot;)
+results$dt.loglik.const &lt;- evaluate_risk(1 - surv.SL.loglik.const, &quot;Discrete-time SL by hand: loglik loss (constrained weights)&quot;)
 results$dt.ipcw   &lt;- evaluate_risk(1 - surv.SL.ipcw,   &quot;Discrete-time SL by hand: IPCW loss&quot;)</code></pre>
 </div>
 </div>
@@ -2004,10 +2021,10 @@ sums over this grid.</p>
 <h2><span class="header-section-number">4.2</span> SL steps 1-4:
 cross-validated integrated Brier score for each pair</h2>
 <pre class="r"><code>set.seed(2232)
-IBS &lt;- matrix(nrow=5,ncol=16)
+IBS &lt;- matrix(nrow=n.fold,ncol=16)
 
 #cross-validation loop
-for(i in 1:5){
+for(i in 1:n.fold){
   
   train &lt;- dta_train[!dta_train$cv.group==i,]
   test &lt;- dta_train[dta_train$cv.group==i,]
@@ -2222,10 +2239,10 @@ colnames(IBS.cv) &lt;- paste0(&quot;cens-&quot;,c(&quot;na&quot;,&quot;cox&quot;
 
 IBS.cv</code></pre>
 <pre><code>##                 cens-na cens-cox cens-coxlasso cens-rfsrc
-## event-na       4.025923 3.764075      3.763569   3.767114
-## event-cox      3.704548 3.422620      3.424491   3.427363
-## event-coxlasso 3.724901 3.447033      3.448015   3.450919
-## event-rfsrc    3.604226 3.318399      3.320780   3.323060</code></pre>
+## event-na       4.026239 3.767582      3.765526   3.770845
+## event-cox      3.702372 3.423859      3.424401   3.429506
+## event-coxlasso 3.723019 3.448964      3.448493   3.453830
+## event-rfsrc    3.593948 3.310850      3.312163   3.315616</code></pre>
 <p>The selected pair of learners (i.e. the pair with the smallest
 cross-validated loss) is the random survival forest for the event and
 Cox regression for censoring. The selected event learner (here the
@@ -2254,11 +2271,11 @@ data (C-index and AUC(t) are shown as percentages).</p>
                            &quot;C-index&quot;, &quot;AUC(10)&quot;))</code></pre>
 <table>
 <colgroup>
-<col width="44%" />
-<col width="14%" />
-<col width="22%" />
-<col width="9%" />
-<col width="9%" />
+<col width="56%" />
+<col width="11%" />
+<col width="17%" />
+<col width="7%" />
+<col width="7%" />
 </colgroup>
 <thead>
 <tr class="header">
@@ -2272,26 +2289,35 @@ data (C-index and AUC(t) are shown as percentages).</p>
 <tbody>
 <tr class="odd">
 <td align="left">Discrete-time SL by hand: L2 loss</td>
-<td align="right">0.214</td>
-<td align="right">13.3</td>
-<td align="right">72.1</td>
-<td align="right">75.4</td>
+<td align="right">0.212</td>
+<td align="right">14.1</td>
+<td align="right">72.2</td>
+<td align="right">75.2</td>
 </tr>
 <tr class="even">
-<td align="left">Discrete-time SL by hand: loglik loss</td>
+<td align="left">Discrete-time SL by hand: loglik loss (unconstrained
+weights)</td>
 <td align="right">0.201</td>
 <td align="right">18.4</td>
 <td align="right">71.9</td>
 <td align="right">74.8</td>
 </tr>
 <tr class="odd">
-<td align="left">Discrete-time SL by hand: IPCW loss</td>
-<td align="right">0.223</td>
-<td align="right">9.4</td>
-<td align="right">71.0</td>
-<td align="right">73.8</td>
+<td align="left">Discrete-time SL by hand: loglik loss (constrained
+weights)</td>
+<td align="right">0.217</td>
+<td align="right">11.8</td>
+<td align="right">71.9</td>
+<td align="right">74.8</td>
 </tr>
 <tr class="even">
+<td align="left">Discrete-time SL by hand: IPCW loss</td>
+<td align="right">0.222</td>
+<td align="right">9.8</td>
+<td align="right">71.0</td>
+<td align="right">73.7</td>
+</tr>
+<tr class="odd">
 <td align="left">Munch &amp; Gerds SL (= RSF): by hand</td>
 <td align="right">0.196</td>
 <td align="right">20.6</td>

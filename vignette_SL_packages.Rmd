@@ -9,7 +9,7 @@ output:
     toc_float: true
     number_sections: true
 params:
-  jossl_path: "/Users/emsurkeo/Library/CloudStorage/OneDrive-LondonSchoolofHygieneandTropicalMedicine/superlearner_survival/joint-survival-super-learner-main/R-code/functions"
+  jossl_path: "R-code/functions"
   run_richer: true
 ---
 
@@ -30,7 +30,7 @@ This vignette applies the super learner (SL) methods described in the paper to t
 
 * the **discrete-time SL** of Polley and van der Laan (2011), using the `SuperLearner` package (Section 4);
 * the **continuous-time ensemble SL** of Westling et al. (2023) using the `survSuperLearner` package, and the similar **continuous-time ensemble SL** of Sabathe & Foucher (2024) using the `survivalSL` package (Section 5);
-* the **continuous-time non-ensemble SL** (joint survival SL) of Munch & Gerds (2025), using code from the `jossl` repository (Section 6).
+* the **continuous-time non-ensemble SL** (joint survival SL) of Munch & Gerds (2026), using code from the `jossl` repository (Section 6).
 
 For comparison we also fit three individual learners: Cox regression, Cox regression with the Lasso, and a random survival forest (Section 3).
 
@@ -39,6 +39,8 @@ The target estimand throughout is the conditional risk of death by 10 years, $1-
 A companion vignette, `vignette_SL_byhand.Rmd`, implements the discrete-time SL and the joint survival SL "by hand", without the packages, to show each step of the algorithm.
 
 In Section 9 we implement the **SL approach based on pseudo observations**, as proposed by Sachs et al. (2019) and summarised in the supplementary materials of the paper (Supplementary Section S2). 
+
+Throughout, we use 10-fold cross-validation. Changing this to 5-fold cross-validation speeds things up and the results are very similar.
 
 ## Running this vignette
 
@@ -60,7 +62,7 @@ library(survivalSL)
 library(timeROC)
 library(survSuperLearner)  # devtools::install_github("tedwestling/survSuperLearner")
 library(pseudo) # for SL using pseudo-observations only
-library(kernlab) # for SL using pseudo-observations only, requires polspline and rpart pckages to be installed
+library(kernlab) # for SL using pseudo-observations only, requires polspline and rpart packages to be installed
 ```
 
 For joint survival super learner we need to obtain the `jossl` function code from Github, as this is not a package. Download the repository at <https://github.com/amnudn/joint-survival-super-learner> and set the parameter `jossl_path` (in the header of this file) to its `R-code/functions` folder. The Munch & Gerds section is skipped if that folder is not found.
@@ -279,7 +281,7 @@ fit_discrete_SL <- function(train, test, X, method, SL.library = SL.library.simp
   SuperLearner(Y = train$event, X = train[, X], newX = test[, X],
                family = binomial(), SL.library = SL.library,
                method = method, id = train$pid, verbose = FALSE,
-               cvControl = list(V = 5))
+               cvControl = list(V = 10))
 }
 
 # survival probabilities from predicted discrete-time hazards (one row per person-period)
@@ -366,7 +368,7 @@ sl.westling <- survSuperLearner(time = dta_train$time, event = dta_train$status,
                                 new.times = 10,
                                 event.SL.library = event.SL.library,
                                 cens.SL.library = cens.SL.library,
-                                cvControl = list(V = 5),
+                                cvControl = list(V = 10),
                                 control = list(saveFitLibrary = TRUE),
                                 verbose = FALSE)
 
@@ -411,7 +413,7 @@ sl.sf <- survivalSL(formula=as.formula(paste("Surv(time, status) ~", paste(covs,
                          data=dta_train,
                          methods=survivalSL.library,
                          metric="ibs",
-                         cv=5,
+                         cv=10,
                          seed=1)
 
 # ensemble weights
@@ -452,7 +454,7 @@ learners <- list(
 set.seed(1)
 sl.jossl <- jossl(learners = list(cause1 = learners, censor = learners),
                   data = as.data.table(dta_train),
-                  time = 10, integrate = TRUE, split.method = "cv5", B = 1,
+                  time = 10, integrate = TRUE, split.method = "cv10", B = 1,
                   time_grid_length = 100, vars = NULL, collapse = TRUE)
 
 sl.jossl$fitted_winners
@@ -472,7 +474,7 @@ Above we used a simple set of learners to illustrate the implementation of the m
 
 ## Discrete-time SL, using 10 time periods
 
-This set of learners that we use for the discrete-time SL follows that used by Tanner et al. (2020): GLMs, Bayesian GLM, glmnet with three values of $\alpha$, GAMs with 2-5 degrees of freedom, seven XGBoost learners and three random forests. Learners with particular tuning parameters are made by small wrapper functions.
+This set of learners that we use for the discrete-time SL follows that used by Tanner et al. (2021): GLMs, Bayesian GLM, glmnet with three values of $\alpha$, GAMs with 2-5 degrees of freedom, seven XGBoost learners and three random forests. Learners with particular tuning parameters are made by small wrapper functions.
 
 ```{r richer-discrete, eval=params$run_richer}
 library(xgboost); library(arm)
@@ -496,7 +498,7 @@ richer.library <- c(
 
 sl10r.L2 <- fit_discrete_SL(train10, test10, X10, "method.NNLS",     as.list(richer.library))
 sl10r.ll <- fit_discrete_SL(train10, test10, X10, "method.NNloglik", as.list(richer.library))
-round(cbind(coef.L2 = sl10r.L2$coef, coef.loglik = sl10r.ll$coef), 3)
+cbind(coef.L2 = sl10r.L2$coef, coef.loglik = sl10r.ll$coef)
 
 results$dt10r.L2 <- evaluate_risk(
   1 - surv_from_haz(sl10r.L2$SL.predict[, 1], test10$pid)[test10$tstart == 9],
@@ -522,10 +524,10 @@ sl.westling.r <- survSuperLearner(time = dta_train$time, event = dta_train$statu
                                   new.times = 10,
                                   event.SL.library = richer.surv.library,
                                   cens.SL.library = richer.surv.library,
-                                  cvControl = list(V = 5),
+                                  cvControl = list(V = 10),
                                   control = list(saveFitLibrary = TRUE), verbose = FALSE)
-round(sl.westling.r$event.coef, 3)
-round(sl.westling.r$cens.coef, 3)
+sl.westling.r$event.coef
+sl.westling.r$cens.coef
 
 # evaluation results
 results$westling.r <- evaluate_risk(1 - as.numeric(sl.westling.r$event.SL.predict),
@@ -543,7 +545,7 @@ sl.sf.r <- survivalSL(formula=as.formula(paste("Surv(time, status) ~", paste(cov
                          data=dta_train,
                          methods=richer.survivalSL.library,
                          metric="ibs",
-                         cv=5,
+                         cv=10,
                          seed=1)
 
 # ensemble weights
@@ -650,7 +652,7 @@ sl.pobs<- SuperLearner(Y = dta_train_p$pseudo,
                             id = dta_train_p$pid,
                             verbose = FALSE, 
                             method = "method.pseudoAUC", 
-                            cvControl = list(V = 5),
+                            cvControl = list(V = 10),
                             control = list(timedex = dta_train_p$ptime == 10))
 ```
 

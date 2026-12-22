@@ -25,7 +25,7 @@ Keogh RH, Diaz-Ordaz K, van Geloven N, Gran JM, Tanner KT. The super learner for
 This vignette implements two of the super learners (SLs) described in the paper "by hand", without the packages written by the methods' developers. The aim is to make each step of the algorithm explicit:
 
 * the **discrete-time SL** of Polley and van der Laan (2011), with all three loss functions outlined in the paper (Section 3);
-* the **joint survival SL** of Munch and Gerds (2025), a continuous-time non-ensemble SL (Section 4).
+* the **joint survival SL** of Munch and Gerds (2026), a continuous-time non-ensemble SL (Section 4).
 
 The companion vignette `vignette_SL_packages.Rmd` fits the same SLs with the `SuperLearner` and `jossl` code.
 
@@ -106,7 +106,7 @@ We assess the predicted 10-year risks obtained using each method using the follo
 * the cumulative/dynamic AUCt at 10 years.
 * a calibration plot: individuals are grouped by tenths of predicted risk, and the mean predicted risk in each group is plotted against the Kaplan-Meier estimate of the 10-year risk in that group.
 
-The functions `Brier`, `ipa`, `c_index_ties` and `wCD_AUCt` are in `setup/functions.R`. The helper function `evaluate_risk()` shown below collects all four measures for a vector of predicted risks), and is used throughout the vignette.
+The functions `Brier`, `ipa`, `c_index_ties` and `wCD_AUCt` are in `setup/functions.R`. The helper function `evaluate_risk()` shown below collects all four measures for a vector of predicted risks, and is used throughout the vignette.
 
 ```{r eval-fn}
 max.event.time <- max(dta_test$time[dta_test$status == 1])
@@ -152,7 +152,7 @@ Folds are defined for individuals, so all of a person's rows in the long data se
 
 ```{r dt-folds}
 n <- nrow(dta_train)
-n.fold <- 5
+n.fold <- 10
 set.seed(1430)
 dta_train$cv.group <- cut(runif(n, 0, n.fold), breaks = seq(0, n.fold, 1),
                           include.lowest = TRUE, labels = FALSE)
@@ -278,8 +278,8 @@ for (i in 1:n.fold) {
     loss.L2[i,j]<-mean((cv.valid.atrisk$status-h)^2)
 
     #loglik loss
-    loss.loglik[i,j]<--mean((log(h)^cv.valid.atrisk$status)*
-                        (log(1-h)^(1-cv.valid.atrisk$status)))
+    loss.loglik[i,j]<--mean((cv.valid.atrisk$status*log(h))+
+                        ((1-cv.valid.atrisk$status)*log(1-h)))
     
     #ipcw loss
     observed <-  cv.valid.1row$status==1 | (cv.valid.1row$status==0 & cv.valid.1row$time>10)
@@ -308,12 +308,19 @@ ensemble.L2 <- nnls(A = haz.pred, b = dta_train_split$status)
 weights.L2 <- ensemble.L2$x / sum(ensemble.L2$x)
 ```
 
-**$L_{loglik}$ loss.** Fit a logistic regression with no intercept of the event indicators on the logit of the cross-validated hazards. As Polley and van der Laan note, the coefficients do not need to be constrained and there is no need to scale the coefficients at the end.
+**$L_{loglik}$ loss.** The coefficients can be estimated from a logistic regression with no intercept of the event indicators on the logit of the cross-validated hazards. Polley and van der Laan (2011) note that the coefficients do not need to be constrained and there is no need to scale the coefficients at the end. However, constraining the coefficients to be non-negative and to sum to 1 is what is done in the `SuperLearner` package using `method.NNloglik`. The constrained coefficients can be estimated using `glmnet` with no penalty (`lambda=0`) and the option `lower.limits=0`, and then scaling the coefficients to sum to 1.
 
 ```{r dt-ens-loglik}
+# unconstrained coefficients
 g.haz <- log(haz.pred/(1-haz.pred))
 ensemble.loglik <- glm(dta_train_split$status ~ -1 + g.haz, family = "binomial")
 weights.loglik <- unname(coef(ensemble.loglik))
+
+# constrained coefficients
+ensemble.loglik.const <- glmnet(x = g.haz, y = dta_train_split$status, family = "binomial",
+              lambda = 0, lower.limits = 0, intercept = FALSE, standardize = FALSE)
+weights.loglik.temp <- as.numeric(coef(ensemble.loglik.const))[-1]   # drop the (zero) intercept
+weights.loglik.const <- weights.loglik.temp / sum(weights.loglik.temp)
 ```
 
 **$L_{IPCW}$ loss.** Among people whose status at 10 years is observed, regress $I(T>10)$ on the cross-validated $\hat S(10|X)$ from each learner by weighted non-negative least squares, with the censoring weights, then scale the coefficients to sum to 1. `nnls` has no weights argument, so we multiply the outcome and the explanatory variables by the square root of the weights. See <https://stackoverflow.com/questions/47888996/weighted-nonnegative-least-squares-in-r>.
@@ -325,10 +332,10 @@ ensemble.ipcw <- nnls(A = surv.pred[observed, ] * sw, b = as.numeric(dta_train$t
 weights.ipcw <- ensemble.ipcw$x / sum(ensemble.ipcw$x)
 ```
 
-We can look at the weights for ensembles based on different loss functions - see below. For example, using the L2 loss function results in an ensemble SL that places a weight of `r round(weights.L2[1], 3)` on the logistic regression without covariates, `r round(weights.L2[2], 3)` on the logistic regression including time and the covariates, `r round(weights.L2[3], 3)` weight on the lasso logistic regression, and a weight of `r round(weights.L2[4], 3)` on the random forest. As noted above, the weights are not constrained under the loglik loss function.
+We can look at the weights for ensembles based on different loss functions - see below. For example, using the L2 loss function results in an ensemble SL that places a weight of `r round(weights.L2[1], 3)` on the logistic regression without covariates, `r round(weights.L2[2], 3)` on the logistic regression including time and the covariates, `r round(weights.L2[3], 3)` weight on the lasso logistic regression, and a weight of `r round(weights.L2[4], 3)` on the random forest.
 
 ```{r dt-weights}
-ensemble.weights <- cbind(L2 = weights.L2, loglik = weights.loglik, IPCW = weights.ipcw)
+ensemble.weights <- cbind(L2 = weights.L2, loglik = weights.loglik, loglik.const = weights.loglik.const, IPCW = weights.ipcw)
 rownames(ensemble.weights) <- learner.names
 round(ensemble.weights, 3)
 ```
@@ -382,17 +389,21 @@ surv.test[,4]<-ave(1-haz.test[,4],dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tst
 #ensemble SL based on L2 loss function
 surv.SL.L2 <- ave(1-haz.test %*% weights.L2,dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
 
-#ensemble SL based on loglik loss function
+#ensemble SL based on loglik loss function (unconstrained coefficients)
 logit<-function(x){log(x/(1-x))}
 expit<-function(x){exp(x)/(1+exp(x))}
 surv.SL.loglik <- ave(1-expit(logit(haz.test) %*% weights.loglik),dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
+
+#ensemble SL based on loglik loss function (constrained coefficients)
+surv.SL.loglik.const <- ave(1-expit(logit(haz.test) %*% weights.loglik.const),dta_test_haz$pid,FUN=cumprod)[dta_test_haz$tstart==9.9]
 
 #ensemble SL based on ipcw
 surv.SL.ipcw   <- surv.test %*% weights.ipcw
 
 #obtaining measures of predictive performance
 results$dt.L2     <- evaluate_risk(1 - surv.SL.L2,     "Discrete-time SL by hand: L2 loss")
-results$dt.loglik <- evaluate_risk(1 - surv.SL.loglik, "Discrete-time SL by hand: loglik loss")
+results$dt.loglik <- evaluate_risk(1 - surv.SL.loglik, "Discrete-time SL by hand: loglik loss (unconstrained weights)")
+results$dt.loglik.const <- evaluate_risk(1 - surv.SL.loglik.const, "Discrete-time SL by hand: loglik loss (constrained weights)")
 results$dt.ipcw   <- evaluate_risk(1 - surv.SL.ipcw,   "Discrete-time SL by hand: IPCW loss")
 ```
 
@@ -418,10 +429,10 @@ Each learner's predicted cumulative hazard is evaluated on a common time grid, w
 
 ```{r jss-cv}
 set.seed(2232)
-IBS <- matrix(nrow=5,ncol=16)
+IBS <- matrix(nrow=n.fold,ncol=16)
 
 #cross-validation loop
-for(i in 1:5){
+for(i in 1:n.fold){
   
   train <- dta_train[!dta_train$cv.group==i,]
   test <- dta_train[dta_train$cv.group==i,]
